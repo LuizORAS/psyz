@@ -202,14 +202,21 @@ static void GPU_SyncIfPending(void) {
     }
 }
 
+// A packet's length: a word of PSY-Z's own tag, the top byte of the PS1's
+#ifdef PSYZ_WIDE_TAG
+#define PACKET_LEN(p) ((p)->len)
+#else
+#define PACKET_LEN(p) ((u_long)getlen(p))
+#endif
+
 static void GPU_Enqueue(u_long* packets) {
     DR_ENV* env = (DR_ENV*)packets;
     gpu_busy = 1;
     if (sizeof(u_long) == 4) {
         // fast path for 32-bit systems
         while (1) {
-            if (env->len > 0) {
-                DispatchPackets((u_long*)env->code, (int)env->len);
+            if (PACKET_LEN(env) > 0) {
+                DispatchPackets((u_long*)env->code, (int)PACKET_LEN(env));
             }
             if (isendprim(env)) {
                 break;
@@ -222,9 +229,9 @@ static void GPU_Enqueue(u_long* packets) {
         return;
     }
     while (1) {
-        if (queue_len + env->len > LEN(queue_buf)) {
-            if (env->len > 0x100) {
-                ERRORF("packet 0x%X long, likely corrupted", env->len);
+        if (queue_len + PACKET_LEN(env) > LEN(queue_buf)) {
+            if (PACKET_LEN(env) > 0x100) {
+                ERRORF("packet 0x%X long, likely corrupted", PACKET_LEN(env));
             }
             INFOF("GPU queue full, flushing");
             GPU_Flush();
@@ -239,18 +246,18 @@ static void GPU_Enqueue(u_long* packets) {
             if ((code >= 0x20 && code < 0x80) || getcode(env) == 0x02) {
                 // it is a prim, we need to split
                 u32* prim_data = (u32*)env->code;
-                for (u_long i = 0; i < env->len; i++) {
+                for (u_long i = 0; i < PACKET_LEN(env); i++) {
                     queue_buf[queue_len + i] = prim_data[i];
                 }
-            } else if (env->len > 0) {
+            } else if (PACKET_LEN(env) > 0) {
                 // TODO this is a temporary solution:
                 // if gpu commands get merged with primitives, this will not
                 // work
                 memcpy(queue_buf + queue_len, env->code,
-                       env->len * sizeof(u_long));
+                       PACKET_LEN(env) * sizeof(u_long));
             }
         }
-        queue_len += (int)env->len;
+        queue_len += (int)PACKET_LEN(env);
         if (isendprim(env)) {
             break;
         }

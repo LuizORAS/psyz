@@ -300,6 +300,10 @@ int FntOpen(int x, int y, int w, int h, int isbg, int n) {
     return n_fonts_open++;
 }
 
+// FntFlush links the font's sprites, in PSY-Z's own memory, into a list: with
+// PSYZ_PS1_PRIMS a list reaches only 24 bits of address, so a program that
+// builds with it gives its own.
+#if !defined(__psyz) || defined(PSYZ_WIDE_TAG)
 u_long* FntFlush(int id) {
     DR_MODE* dr;
     struct Font* font;
@@ -425,6 +429,7 @@ u_long* FntFlush(int id) {
     *font->buffer = '\0';
     return (u_long*)dr;
 }
+#endif
 
 #ifndef __psyz
 INCLUDE_ASM("asm/nonmatchings/libgpu/font", FntPrint);

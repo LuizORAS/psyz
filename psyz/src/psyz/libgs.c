@@ -142,6 +142,10 @@ void GsSwapDispBuff(void) {
     GsSetDrawBuffOffset();
 }
 
+// GsSortClear links a tile in PSY-Z's own memory into the table: with
+// PSYZ_PS1_PRIMS a list reaches only 24 bits of address, so a program that
+// builds with it gives its own.
+#ifdef PSYZ_WIDE_TAG
 void GsSortClear(unsigned char r, unsigned char g, unsigned char b, GsOT* ot) {
     tile_bg_clear[PSDIDX].r0 = r;
     tile_bg_clear[PSDIDX].g0 = g;
@@ -156,5 +160,6 @@ void GsSortClear(unsigned char r, unsigned char g, unsigned char b, GsOT* ot) {
     tile_bg_clear[PSDIDX].h = (short)VWD0;
     AddPrim((OT_TYPE*)ot->tag, &tile_bg_clear[PSDIDX]);
 }
+#endif
 
 void GsDrawOt(GsOT* ot) { DrawOTag((OT_TYPE*)ot->tag); }

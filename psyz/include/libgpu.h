@@ -118,6 +118,22 @@ extern int (*GPU_printf)(); /* printf() object */
     (p)->v3 = (_v0) + (_h)
 
 /*
+ * The tag that starts each primitive and ordering-table entry. PSY-Z's own
+ * (PSYZ_WIDE_TAG) holds the next item's full address and the length in two
+ * words. With PSYZ_PS1_PRIMS it is the PS1's one word, the length in the top
+ * byte and the address's low 24 bits, which nextPrim completes with
+ * 0x80000000: for a 32-bit program that keeps every list in the 16 MiB from
+ * 0x80000000, as the PS1 keeps them in its RAM.
+ */
+#if defined(__psyz) && !defined(PSYZ_PS1_PRIMS)
+#define PSYZ_WIDE_TAG
+#endif
+#if defined(PSYZ_PS1_PRIMS) && defined(__SIZEOF_POINTER__) &&                 \
+    __SIZEOF_POINTER__ != 4
+#error "PSYZ_PS1_PRIMS needs 32-bit pointers"
+#endif
+
+/*
  * Primitive Handling Macros
  */
 #define setlen(p, _len) (((P_TAG*)(p))->len = (u_char)(_len))
@@ -128,7 +144,7 @@ extern int (*GPU_printf)(); /* printf() object */
 #define getcode(p) (u_char)(((P_TAG*)(p))->code)
 #define getaddr(p) (u_long)(((P_TAG*)(p))->addr)
 
-#ifdef __psyz
+#ifdef PSYZ_WIDE_TAG
 #undef nextPrim
 #define nextPrim(p) (void*)(((P_TAG*)(p))->addr)
 #else
@@ -204,7 +220,7 @@ typedef struct {
     int w, h; /**< Width and height of the rectangular area */
 } RECT32;
 
-#ifdef __psyz
+#ifdef PSYZ_WIDE_TAG
 #define O_TAG                                                                  \
     u_long tag;                                                                \
     u_long len
@@ -217,7 +233,7 @@ typedef struct {
 #endif
 
 typedef struct {
-#ifndef __psyz
+#ifndef PSYZ_WIDE_TAG
     unsigned addr : 24;
     unsigned len : 8;
 #else

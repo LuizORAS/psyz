@@ -47,11 +47,14 @@ typedef unsigned char PACKET;
  * @brief Ordering table tag
  */
 typedef struct {
-#ifndef __psyz
+#if !defined(__psyz)
     unsigned p : 24;
     unsigned char num : 8;
-#else
+#elif defined(PSYZ_WIDE_TAG)
     O_TAG;
+#else
+    unsigned p : 24;
+    unsigned num : 8; /* one unit under either bit-field layout */
 #endif
 } GsOT_TAG;
 
@@ -232,7 +235,7 @@ typedef struct {
 typedef struct {
     u_long attribute;     /**< Attribute */
     short x, y;           /**< Display position */
-    short w, h;           /**< Sprite size */
+    u_short w, h;         /**< Sprite size */
     u_short tpage;        /**< Texture page ID */
     u_char u, v;          /**< Texture coordinates */
     short cx, cy;         /**< Rotation center */
@@ -248,10 +251,13 @@ typedef struct {
  * Used to draw images.
  */
 typedef struct {
-    short x, y;     /**< Display position */
-    short w, h;     /**< Image size */
-    u_short* pixel; /**< Pointer to pixel data */
-    u_short* clut;  /**< Pointer to CLUT data */
+    u_long pmode;   /**< Pixel mode */
+    short px, py;   /**< Image position in VRAM */
+    u_short pw, ph; /**< Image size */
+    u_long* pixel;  /**< Pointer to pixel data */
+    short cx, cy;   /**< CLUT position in VRAM */
+    u_short cw, ch; /**< CLUT size */
+    u_long* clut;   /**< Pointer to CLUT data */
 } GsIMAGE;
 
 /**

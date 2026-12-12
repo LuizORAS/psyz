@@ -274,9 +274,15 @@ int MoveImage(RECT* rect, int x, int y) {
     if (!rect->w || !rect->h) {
         return -1;
     }
-#if __psyz
+#if defined(PSYZ_WIDE_TAG)
 #define MOVE_IMAGE_DATA_INDEX 3
     u_long move_image[6] = {0, 0, 0, 0, 0, 0};
+    setlen(move_image, 4);
+    setcode(move_image, 0x80);
+    termPrim(move_image);
+#elif defined(__psyz)
+#define MOVE_IMAGE_DATA_INDEX 2
+    u_long move_image[5] = {0, 0, 0, 0, 0};
     setlen(move_image, 4);
     setcode(move_image, 0x80);
     termPrim(move_image);
@@ -301,8 +307,13 @@ OT_TYPE* ClearOTag(OT_TYPE* ot, int n) {
         setaddr(ot, ot + 1);
         ot++;
     }
-#ifdef __psyz
+#if defined(PSYZ_WIDE_TAG)
     setaddr(ot, D_800B89E4);
+    setlen(ot, 0);
+#elif defined(__psyz)
+    // the PS1's terminator holds four empty words, and PSY-Z's own memory is
+    // past a 24-bit address's reach: the table ends at its last entry
+    termPrim(ot);
     setlen(ot, 0);
 #else
     *ot = (u_long)D_800B89E4 & 0xFFFFFF;
@@ -316,8 +327,13 @@ OT_TYPE* ClearOTagR(OT_TYPE* ot, int n) {
     }
 
     D_800B8920->otc(ot, n);
-#ifdef __psyz
+#if defined(PSYZ_WIDE_TAG)
     setaddr(ot, D_800B89E4);
+    setlen(ot, 0);
+#elif defined(__psyz)
+    // the PS1's terminator holds four empty words, and PSY-Z's own memory is
+    // past a 24-bit address's reach: the table ends at its last entry
+    termPrim(ot);
     setlen(ot, 0);
 #else
     *ot = (u_long)D_800B89E4 & 0xFFFFFF;

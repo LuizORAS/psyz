@@ -24,6 +24,7 @@ if(NOT PSP)
 endif()
 
 option(GTE_USE_HW_SQRT "Use hardware-accelerated sqrt (C math library)" OFF)
+option(PSYZ_PS1_PRIMS "Primitives and ordering tables in the PS1's layout, for a 32-bit program that keeps its lists in the 16 MiB from 0x80000000" OFF)
 
 set(PSYZ_SOURCES
     src/platform/psyz.c
@@ -334,6 +335,9 @@ endif()
 
 add_library(psyz STATIC ${PSYZ_SOURCES})
 target_compile_definitions(psyz PUBLIC __psyz)
+if(PSYZ_PS1_PRIMS)
+    target_compile_definitions(psyz PUBLIC PSYZ_PS1_PRIMS)
+endif()
 target_compile_definitions(psyz PRIVATE _FILE_OFFSET_BITS=64)
 if(EMSCRIPTEN)
     target_compile_definitions(psyz PUBLIC PLATFORM_WEB=1)
