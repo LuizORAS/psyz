@@ -339,11 +339,24 @@ static void cache_last_result(const u_char* result, size_t len, int intr) {
 }
 
 static int is_disk_loaded = 0;
+
+// The drive: a read (CdlReadN, CdlReadS) takes one sector at the drive's
+// pace, 75 a second or 150 at double speed (CdlModeSpeed), as a kernel device
+// interrupt (drive_tick). With CdlModeRT an audio sector goes to the ADPCM
+// decoder when the filter takes it (CdlModeSF), and never to the program; any
+// other sector waits in the drive's buffer and raises CdlDataReady, and
+// CdGetSector reads its bytes in order, from its header with CdlModeSize1 or
+// from its data, until the next sector replaces it.
+static int drive_reading = 0;
+static int drive_next = 0;     // the sector the read takes next
+static u_char drive_header[8]; // the last sector's header and subheader
+static int drive_header_valid = 0;
 static u_char data_sector[SECTOR_SIZE];
-static int data_read_active = 0;
 static int data_sector_valid = 0;
-static int data_sector_number = 0;
-static int data_getsector_count = 0;
+static size_t data_fifo_pos = 0; // 0 until CdGetSector starts the sector
+static volatile int ready_intr = CdlNoIntr; // until CdReady takes it
+static u_char ready_result[8];
+static void drive_stop(void);
 
 // Compute the absolute sector of the disc lead-out, used by CdlGetTD with
 // param = 0x00. Equals the absolute sector where the last track's file ends.
@@ -466,37 +479,36 @@ end:
 
 #define XA_DECODED_MAX_FRAMES 4032            // 18 blocks * 4 sub * 28 samples
 #define XA_STEP_Q16 ((37800u << 16) / 44100u) // 56173
-// Real hardware keeps reading sectors and discards the ones rejected by the
-// filter, so once the selected file/channel ends playback goes silent. Give up
-// after this many consecutive rejected sectors instead of scanning the disc
-// for the next matching one, which is unrelated audio.
-#define XA_MAX_SECTOR_GAP 64
+#define XA_STEP_18900_Q16 ((18900u << 16) / 44100u)
+// The frames the drive has decoded and the SPU has not pulled yet: eight
+// sectors' worth, the oldest dropped when the SPU falls behind.
+#define XA_QUEUE_FRAMES (8 * XA_DECODED_MAX_FRAMES)
 
 static struct {
     short decoded[XA_DECODED_MAX_FRAMES * 2];
     int active;
     unsigned char filter_file;
     unsigned char filter_channel;
-    int decoded_count;
-    int decoded_pos;
     int hist_l_old, hist_l_older;
     int hist_r_old, hist_r_older;
     // Hermite ring: index [0]=oldest .. [3]=newest per channel
     short rh_l[4], rh_r[4];
     unsigned int phase; // 16.16 fractional position into the input stream
-    int cur_abs_sector; // absolute last sector used, for CdlGetlocL
-    int stream_ended;   // filtered file/channel ran out, emit silence
+    unsigned int step;  // the input's rate over the output's, in 16.16
+    short queue[XA_QUEUE_FRAMES * 2];
+    unsigned int queue_read;
+    unsigned int queue_count;
 } xa;
 
 static void xa_reset_stream(void) {
-    xa.decoded_count = 0;
-    xa.decoded_pos = 0;
     xa.hist_l_old = xa.hist_l_older = 0;
     xa.hist_r_old = xa.hist_r_older = 0;
     memset(xa.rh_l, 0, sizeof(xa.rh_l));
     memset(xa.rh_r, 0, sizeof(xa.rh_r));
-    xa.phase = 0;
-    xa.stream_ended = 0;
+    xa.phase = 3 << 16; // three input frames fill the Hermite ring first
+    xa.step = XA_STEP_Q16;
+    xa.queue_read = 0;
+    xa.queue_count = 0;
 }
 
 static int xa_sector_matches(unsigned char file, unsigned char channel) {
@@ -570,59 +582,47 @@ static int xa_decode_user_mono_4bit(const unsigned char* user) {
     return frame;
 }
 
-static int xa_read_and_decode_sector(void) {
-    unsigned char sector[SECTOR_SIZE];
-    int gap = 0;
-    while (!xa.stream_ended) {
-        const size_t n = fread(sector, 1, SECTOR_SIZE, track_file);
-        if (n != SECTOR_SIZE) {
-            return 0; // EOF or short read
-        }
-        xa.cur_abs_sector++;
-        const unsigned char file = sector[0x10];
-        const unsigned char channel = sector[0x11];
-        const unsigned char submode = sector[0x12];
-        const unsigned char ci = sector[0x13];
-        if ((submode & 0x44) != 0x44 || !xa_sector_matches(file, channel)) {
-            // data sector or filtered out, skip from XA stream
-            if (++gap >= XA_MAX_SECTOR_GAP) {
-                xa.stream_ended = 1;
-            }
-            continue;
-        }
-        const unsigned char* user = &sector[0x18];
-        int stereo = (ci & 0x03) == 1;
-        int rate18900 = (ci & 0x04) != 0;
-        int bits8 = (ci & 0x30) != 0;
-        if (rate18900 || bits8) {
-            LOG_ONCE(
-                "XA: 18900Hz or 8-bit not supported, decoding as 4bit/37800");
-        }
-        if (stereo) {
-            xa.decoded_count = xa_decode_user_stereo_4bit(user);
-        } else {
-            xa.decoded_count = xa_decode_user_mono_4bit(user);
-        }
-        xa.decoded_pos = 0;
-        return 1;
+// Decodes an audio sector the drive read and the filter took into the queue.
+static void xa_queue_sector(const unsigned char* sector) {
+    const unsigned char ci = sector[0x13];
+    const unsigned char* user = &sector[0x18];
+    int stereo = (ci & 0x03) == 1;
+    int bits8 = (ci & 0x30) != 0;
+    int count;
+    if (bits8) {
+        LOG_ONCE("XA: 8-bit not supported, decoding as 4-bit");
     }
-    memset(xa.decoded, 0, sizeof(xa.decoded));
-    xa.decoded_count = XA_DECODED_MAX_FRAMES / 2;
-    xa.decoded_pos = 0;
-    return 1;
+    Psyz_AudioLock();
+    xa.step = (ci & 0x04) ? XA_STEP_18900_Q16 : XA_STEP_Q16;
+    if (stereo) {
+        count = xa_decode_user_stereo_4bit(user);
+    } else {
+        count = xa_decode_user_mono_4bit(user);
+    }
+    for (int i = 0; i < count; i++) {
+        unsigned int at;
+        if (xa.queue_count == XA_QUEUE_FRAMES) {
+            xa.queue_read = (xa.queue_read + 1) % XA_QUEUE_FRAMES;
+            xa.queue_count--;
+        }
+        at = (xa.queue_read + xa.queue_count) % XA_QUEUE_FRAMES;
+        xa.queue[at * 2 + 0] = xa.decoded[i * 2 + 0];
+        xa.queue[at * 2 + 1] = xa.decoded[i * 2 + 1];
+        xa.queue_count++;
+    }
+    Psyz_AudioUnlock();
 }
 
-// Pull next 37800 Hz stereo input frame into the Hermite ring buffers.
-// Returns 1 on success, 0 if stream ended.
+// Pull the next stereo input frame of the queue into the Hermite ring
+// buffers. Returns 1 on success, 0 while the drive has decoded no more.
 static int xa_advance_input(void) {
-    if (xa.decoded_pos >= xa.decoded_count) {
-        if (!xa_read_and_decode_sector()) {
-            return 0;
-        }
+    if (!xa.queue_count) {
+        return 0;
     }
-    short l = xa.decoded[xa.decoded_pos * 2 + 0];
-    short r = xa.decoded[xa.decoded_pos * 2 + 1];
-    xa.decoded_pos++;
+    short l = xa.queue[xa.queue_read * 2 + 0];
+    short r = xa.queue[xa.queue_read * 2 + 1];
+    xa.queue_read = (xa.queue_read + 1) % XA_QUEUE_FRAMES;
+    xa.queue_count--;
     xa.rh_l[0] = xa.rh_l[1];
     xa.rh_l[1] = xa.rh_l[2];
     xa.rh_l[2] = xa.rh_l[3];
@@ -652,28 +652,18 @@ static short hermite4(
     return clamp16(iv);
 }
 
+// Resamples the queue to the SPU's rate. Gives fewer frames than asked, down
+// to none, while the drive has not decoded the rest.
 static size_t xa_pull_samples(short* buf, size_t max_frames) {
     size_t written = 0;
-    int hit_eof = 0;
     Psyz_AudioLock();
-    if (!is_playing || !track_file || !xa.active) {
+    if (!is_playing || !xa.active) {
         goto end;
-    }
-    // Prime Hermite ring on first call so we have y0..y2 valid.
-    while (xa.rh_l[3] == 0 && xa.rh_l[2] == 0 && xa.rh_l[1] == 0 &&
-           xa.decoded_pos == 0 && xa.decoded_count == 0) {
-        if (!xa_advance_input()) {
-            hit_eof = 1;
-            goto end;
-        }
-        if (xa.decoded_count > 0)
-            break;
     }
     while (written < max_frames) {
         // Advance input as many times as needed to get phase < 1.0.
         while (xa.phase >= 0x10000) {
             if (!xa_advance_input()) {
-                hit_eof = 1;
                 goto end;
             }
             xa.phase -= 0x10000;
@@ -687,18 +677,11 @@ static size_t xa_pull_samples(short* buf, size_t max_frames) {
             buf[written * 2 + 1] = hermite4(
                 xa.rh_r[0], xa.rh_r[1], xa.rh_r[2], xa.rh_r[3], xa.phase);
         }
-        xa.phase += XA_STEP_Q16;
+        xa.phase += xa.step;
         written++;
     }
 end:
-    if (hit_eof) {
-        is_playing = 0;
-        xa.active = 0;
-    }
     Psyz_AudioUnlock();
-    if (hit_eof) {
-        Psyz_KernelPost(cd_data_end);
-    }
     return written;
 }
 
@@ -825,8 +808,7 @@ static void psyz_play() {
         DEBUGF("audio already playing");
         return;
     }
-    data_read_active = 0;
-    data_sector_valid = 0;
+    drive_stop();
     if (!need_cdda_rewind) {
         Psyz_AudioLock();
         is_playing = 1;
@@ -844,32 +826,86 @@ static void psyz_play() {
     Psyz_AudioUnlock();
 }
 
-// Begin XA streaming at CD_pos (CdlReadN / CdlReadS).
-static void psyz_xa_read(void) {
-    if (!(CD_mode & CdlModeRT)) {
-        LOG_ONCE("CdlReadN/ReadS without CdlModeRT not implemented");
+static unsigned int drive_rate(void) {
+    return (CD_mode & CdlModeSpeed) ? 150 : 75;
+}
+
+// One sector of the read, as the drive takes it: see drive_reading.
+static void drive_tick(void) {
+    u_char sector[SECTOR_SIZE];
+    if (!drive_reading) {
         return;
     }
-    data_read_active = 0;
+    if (read_disk_sector(drive_next, sector) < 0) {
+        drive_stop();
+        if (!disk_read_cb && drive_next >= lead_out_sector()) {
+            ready_intr = CdlDataEnd; // past the disc's end
+            cd_data_end();
+            return;
+        }
+        // a sector the disc cannot give
+        memset(ready_result, 0, sizeof(ready_result));
+        ready_result[0] = (u_char)(CD_status | CdlStatError);
+        ready_intr = CdlDiskError;
+        if (CD_cbready) {
+            CD_cbready(CdlDiskError, ready_result);
+        }
+        return;
+    }
+    drive_next++;
+    memcpy(drive_header, sector + 12, sizeof(drive_header));
+    drive_header_valid = 1;
+    if ((CD_mode & CdlModeRT) && (sector[0x12] & 0x44) == 0x44) {
+        if (xa_sector_matches(sector[0x10], sector[0x11])) {
+            xa_queue_sector(sector);
+        }
+        return;
+    }
+    memcpy(data_sector, sector, SECTOR_SIZE);
+    data_sector_valid = 1;
+    data_fifo_pos = 0;
+    memset(ready_result, 0, sizeof(ready_result));
+    ready_result[0] = (u_char)CD_status;
+    ready_intr = CdlDataReady;
+    if (CD_cbready) {
+        CD_cbready(CdlDataReady, ready_result);
+    }
+}
+
+// Starts the read at CD_pos (CdlReadN, CdlReadS): its first sector comes
+// one sector's time later; with CdlModeRT the ADPCM decoder starts too.
+static void drive_start(void) {
+    drive_reading = 1;
+    drive_next = CdPosToInt(&CD_pos);
     data_sector_valid = 0;
-    if (open_track_at_cd_pos()) {
+    ready_intr = CdlNoIntr;
+    CD_status |= CdlStatRead;
+    if (CD_mode & CdlModeRT) {
+        Psyz_AudioLock();
+        xa_reset_stream();
+        xa.active = 1;
+        is_playing = 1;
+        Psyz_AudioUnlock();
+    }
+    Psyz_KernelSetDeviceRate(PSYZ_DEVICE_CDROM, drive_rate(), drive_tick);
+}
+
+// Ends a read: the drive keeps the last sector it gave.
+static void drive_stop(void) {
+    if (!drive_reading) {
         return;
     }
-    Psyz_AudioLock();
-    xa_reset_stream();
-    xa.cur_abs_sector = CdPosToInt(&CD_pos) - 1;
-    xa.active = 1;
-    is_playing = 1;
-    Psyz_AudioUnlock();
+    drive_reading = 0;
+    CD_status &= ~CdlStatRead;
+    Psyz_KernelSetDeviceRate(PSYZ_DEVICE_CDROM, 0, NULL);
 }
 
 static void psyz_stop() {
     need_cdda_rewind = 1;
+    drive_stop();
     Psyz_AudioLock();
     is_playing = 0;
     xa.active = 0;
-    data_read_active = 0;
-    data_sector_valid = 0;
     close_track_file();
     cd_buf_pos = 0;
     cd_buf_count = 0;
@@ -877,11 +913,10 @@ static void psyz_stop() {
 }
 
 static void psyz_pause() {
+    drive_stop();
     Psyz_AudioLock();
     is_playing = 0;
     xa.active = 0;
-    data_read_active = 0;
-    data_sector_valid = 0;
     Psyz_AudioUnlock();
 }
 
@@ -940,23 +975,34 @@ int CD_vol(CdlATV* vol) {
     return 0;
 }
 
+// The next `size` words of the sector in the drive's buffer: from its header
+// (CdlModeSize1, 2340 bytes) or from its data (2048 bytes); past its end, 0.
 int CD_getsector(void* madr, int size) {
     size_t bytes = (size_t)size * 4;
-    if (!data_sector_valid || !madr)
+    size_t first = (CD_mode & CdlModeSize1) ? 12 : 24;
+    size_t end = (CD_mode & CdlModeSize1) ? SECTOR_SIZE : 24 + 2048;
+    size_t n;
+    if (!data_sector_valid || !madr) {
         return -1;
-    size_t offset = data_getsector_count++ == 0 ? 12u : 24u;
-    if (offset + bytes > sizeof(data_sector))
-        return -1;
-    memcpy(madr, data_sector + offset, bytes);
-    if (offset == 24u) {
-        data_sector_valid = 0;
-        data_sector_number++;
-        data_getsector_count = 0;
     }
+    if (!data_fifo_pos) {
+        data_fifo_pos = first;
+    }
+    n = data_fifo_pos < end ? end - data_fifo_pos : 0;
+    if (n > bytes) {
+        n = bytes;
+    }
+    memcpy(madr, data_sector + data_fifo_pos, n);
+    memset((u_char*)madr + n, 0, bytes - n);
+    data_fifo_pos += n;
     return 0;
 }
 int CD_getsector2(void) { NOT_IMPLEMENTED; }
-void CD_datasync(int mode) { NOT_IMPLEMENTED; }
+// A transfer from the drive's buffer ends at once (CD_getsector).
+int CD_datasync(int mode) {
+    (void)mode;
+    return 0;
+}
 
 int CD_initvol(void) {
     CdlATV vol = {128, 0, 128, 0};
@@ -980,21 +1026,30 @@ int CD_sync(int mode, u_char* result) {
     }
     return last_intr;
 }
+// The sector the drive gave and CdReady has not taken (CdlDataReady), the
+// disc's end (CdlDataEnd) or a sector the disc cannot give (CdlDiskError).
+// Mode 0 waits for the next sector of a read: with the counted clock, whose
+// time stands still until VSync, it comes at once.
 int CD_ready(int mode, u_char* result) {
-    (void)mode;
-    if (!data_read_active)
-        return CdlNoIntr;
-    if (!data_sector_valid) {
-        if (read_disk_sector(data_sector_number, data_sector) < 0) {
-            return CdlDiskError;
+    int intr;
+    for (;;) {
+        intr = ready_intr;
+        if (intr != CdlNoIntr) {
+            ready_intr = CdlNoIntr;
+            if (result) {
+                memcpy(result, ready_result, sizeof(ready_result));
+            }
+            return intr;
         }
-        data_sector_valid = 1;
-        data_getsector_count = 0;
+        if (mode || !drive_reading) {
+            return CdlNoIntr;
+        }
+        if (Psyz_ClockIsCounted()) {
+            drive_tick();
+        } else {
+            Psyz_KernelPoll();
+        }
     }
-    if (result) {
-        result[0] = (u_char)CD_status;
-    }
-    return CdlDataReady;
 }
 static int CD_command(u_char com, u_char* param, u_char* result, s32 arg3);
 
@@ -1042,20 +1097,17 @@ static int CD_command(u_char com, u_char* param, u_char* result, s32 arg3) {
         break;
     case CdlReadN:
     case CdlReadS:
-        if (CD_mode & CdlModeRT) {
-            psyz_xa_read();
-        } else {
-            Psyz_AudioLock();
-            is_playing = 0;
-            xa.active = 0;
-            need_cdda_rewind = 1;
-            Psyz_AudioUnlock();
-            data_sector_number = CdPosToInt(&CD_pos);
-            data_sector_valid = 0;
-            data_getsector_count = 0;
-            data_read_active = 1;
-            CD_status |= CdlStatRead;
-        }
+        Psyz_AudioLock();
+        is_playing = 0;
+        xa.active = 0;
+        need_cdda_rewind = 1;
+        Psyz_AudioUnlock();
+        drive_start();
+        break;
+    case CdlSeekL:
+    case CdlSeekP:
+        // the head moves to CD_pos and the read ends
+        psyz_pause();
         break;
     case CdlSetfilter:
         if (!param) {
@@ -1097,44 +1149,37 @@ static int CD_command(u_char com, u_char* param, u_char* result, s32 arg3) {
         if (*param & CdlModeSize0) {
             LOG_ONCE("%s does not support CdlModeSize0", CD_comstr[com]);
         }
-        if (*param & CdlModeSize1) {
-            LOG_ONCE("%s does not support CdlModeSize1", CD_comstr[com]);
-        }
-        if (*param & CdlModeSpeed) {
-            LOG_ONCE("%s does not support CdlModeSpeed", CD_comstr[com]);
-        }
-        if (*param & CdlModeStream2) {
-            LOG_ONCE("%s does not support CdlModeStream2", CD_comstr[com]);
-        }
-        if (*param & CdlModeStream) {
-            LOG_ONCE("%s does not support CdlModeStream", CD_comstr[com]);
-        }
         Psyz_AudioLock();
         CD_mode = *param;
         Psyz_AudioUnlock();
+        if (drive_reading) {
+            // the drive reads on at its new speed
+            Psyz_KernelSetDeviceRate(
+                PSYZ_DEVICE_CDROM, drive_rate(), drive_tick);
+        }
         break;
     case CdlGetlocL: {
         if (!result) {
             ERRORF("%s got NULL result", CD_comstr[com]);
             return -2;
         }
-        // always return XA sector if XA playback is active
-        int cur = xa.active ? xa.cur_abs_sector : CdPosToInt(&CD_pos);
-        if (cur < 0) {
-            cur = 0;
+        // the header and subheader of the last sector the drive read
+        if (drive_header_valid) {
+            memcpy(result, drive_header, sizeof(drive_header));
+        } else {
+            CdlLOC loc;
+            CdIntToPos(CdPosToInt(&CD_pos), &loc);
+            result[0] = loc.minute;
+            result[1] = loc.second;
+            result[2] = loc.sector;
+            result[3] = 0x02;
+            result[4] = xa.filter_file;
+            result[5] = xa.filter_channel;
+            result[6] = 0x00;
+            result[7] = 0x00;
         }
-        CdlLOC loc;
-        CdIntToPos(cur, &loc);
-        result[0] = loc.minute;
-        result[1] = loc.second;
-        result[2] = loc.sector;
-        result[3] = 0x01;
-        result[4] = xa.filter_file;
-        result[5] = xa.filter_channel;
-        result[6] = 0x00;
-        result[7] = 0x00;
-        u_char status_result[8] = {(u_char)CD_status, 0, 0, 0, 0, 0, 0, 0};
-        cache_last_result(status_result, sizeof(status_result), CdlComplete);
+        // the drive answers with these 8 bytes alone, without its status
+        cache_last_result(result, 8, CdlComplete);
         break;
     }
     case CdlGetlocP:
@@ -1226,12 +1271,14 @@ int CdReading() {
 
 void ExecCd() { NOT_IMPLEMENTED; }
 
-// The sectors come through read_disk_sector, as CdReady's do, and the read
-// ends at once: the read callback runs before CdRead returns.
+// The sectors come through read_disk_sector, as the drive's do, and the read
+// ends at once: the read callback runs before CdRead returns. It ends the
+// drive's read, as the console's CdRead leaves the drive paused.
 int CdRead(int sectors, u_long* buf, int mode) {
     if (sectors <= 0) {
         return 0;
     }
+    drive_stop();
 
     int sector_size;
     switch (mode & (CdlModeSize0 | CdlModeSize1)) {

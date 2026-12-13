@@ -34,14 +34,24 @@ static void SDLCALL audio_callback(void* userdata, SDL_AudioStream* stream,
 }
 
 static bool is_audio_init = false;
+static bool audio_init_failed = false; // the host has no audio: asked once
 int Psyz_AudioInit(void) {
     if (is_audio_init) {
         return 0;
     }
+    if (audio_init_failed) {
+        return -1;
+    }
     Psyz_SpuInit();
+    if (Psyz_ClockIsCounted()) {
+        // the counted clock pulls the SPU's samples itself, at each frame
+        is_audio_init = true;
+        return 0;
+    }
     if (!SDL_WasInit(SDL_INIT_AUDIO)) {
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
             ERRORF("failed to init SDL audio: %s", SDL_GetError());
+            audio_init_failed = true;
             return -1;
         }
     }
@@ -63,6 +73,7 @@ int Psyz_AudioInit(void) {
         ERRORF("failed to open audio device: %s", SDL_GetError());
         SDL_DestroyMutex(mutex);
         mutex = NULL;
+        audio_init_failed = true;
         return -1;
     }
 

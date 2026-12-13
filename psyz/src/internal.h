@@ -47,6 +47,18 @@ void Psyz_KernelPoll(void);
 // Latch completion of a native DMA transfer through the kernel IRQ dispatcher.
 void Psyz_KernelDmaComplete(int channel);
 
+// The devices whose interrupts come at a steady rate.
+enum {
+    PSYZ_DEVICE_CDROM, // the drive's sectors, as it reads them
+    PSYZ_DEVICE_COUNT,
+};
+
+// Runs tick as an interrupt rate_hz times a second of the console's time,
+// the counted clock's or the host's; a rate of 0 stops it. A running device
+// keeps its next deadline when its rate changes.
+void Psyz_KernelSetDeviceRate(
+    int device, unsigned int rate_hz, void (*tick)(void));
+
 // FASYNC implementation for memory cards
 int open_card_fd(int fd, const char* devname, int flag);
 void close_card_fd(int fd);

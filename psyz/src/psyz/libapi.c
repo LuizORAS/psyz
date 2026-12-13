@@ -51,17 +51,20 @@ PsyzVSyncCb Psyz_SetVSyncCb(PsyzVSyncCb cb) {
 }
 
 // VSync(n) with n > 1 presents once and waits n vertical blanks since the
-// previous VSync, as the SDK does for games that run at 30 or 20 fps.
+// previous VSync, as the SDK does for games that run at 30 or 20 fps. With
+// the counted clock nothing is presented or waited for: the vertical blanks
+// are counted, and no time passes between two of them.
 int VSync(int mode) {
     int elapsed, n;
+    int counted = Psyz_ClockIsCounted();
     Psyz_KernelPoll();
     if (mode < 0) {
-        return Psyz_VideoVSync(-1);
+        return counted ? (int)Psyz_ClockFrames() : Psyz_VideoVSync(-1);
     } else if (mode == 1) {
-        return Psyz_VideoVSync(1);
+        return counted ? 0 : Psyz_VideoVSync(1);
     }
     n = mode > 0 ? mode : 1;
-    elapsed = Psyz_VideoVSync(mode);
+    elapsed = counted ? 0 : Psyz_VideoVSync(mode);
     pads_sampled = 0;
     if (g_PsyzVsyncCb) {
         g_PsyzVsyncCb();

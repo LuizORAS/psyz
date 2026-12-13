@@ -39,6 +39,17 @@ void Psyz_DmaWrite(PsyzDmaChannel ch, unsigned offset, u_long value);
 
 u_long Psyz_DmaRead(PsyzDmaChannel ch, unsigned offset);
 
+/**
+ * @brief End a transfer the program made itself with its interrupt enabled
+ *
+ * For a channel PSY-Z does not run, whose words the program copied through
+ * another call (the CD-ROM's through CdGetSector): the channel's DMACallback
+ * runs as an interrupt, at once or when the running interrupt returns.
+ *
+ * @param ch Channel whose transfer ended
+ */
+void Psyz_DmaComplete(PsyzDmaChannel ch);
+
 u32 Psyz_DmaReadControl(void);
 void Psyz_DmaWriteControl(u32 value);
 

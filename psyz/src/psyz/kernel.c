@@ -111,6 +111,27 @@ static long rcnt_auto_ack[4] = {1, 1, 1, 1};
 static RootCounter counters[3];
 static AtomicWord poll_deadline_us;
 
+// The counted clock (Psyz_ClockSetCounted): the console's time in
+// microseconds, the thirds of a microsecond an NTSC frame (1001/60 ms) leaves
+// over, the vertical blanks, and the SPU samples owed, in 60000ths of one.
+static int clock_counted;
+static uint32_t counted_us;
+static unsigned counted_us_thirds;
+static unsigned counted_frames;
+static unsigned counted_samples_owed;
+
+// A device's interrupt at a steady rate (Psyz_KernelSetDeviceRate): when the
+// next comes due, and the remainder of 1000000 / rate_hz it carries.
+typedef struct {
+    uint32_t next_us;
+    uint32_t period_us; // 0 while stopped
+    uint32_t period_frac;
+    uint32_t frac_acc;
+    uint32_t rate_hz;
+    void (*tick)(void);
+} DeviceTimer;
+static DeviceTimer devices[PSYZ_DEVICE_COUNT];
+
 static PendingEvent pending[32];
 static int pending_len;
 
@@ -157,6 +178,11 @@ static void KernelUnlock(void) {
     }
     lock_owner = 0;
     Psyz_OsUnlock(kernel_lock);
+}
+
+// The console's time: the host's clock, or the counted one.
+static uint32_t NowUs(void) {
+    return clock_counted ? counted_us : Psyz_OsNowUs();
 }
 
 static Event* EventAt(long event) {
@@ -333,10 +359,47 @@ void Psyz_KernelPost(void (*fn)(void)) {
     Psyz_OsBellRing(bell_irq);
 }
 
+// One frame of the counted clock: its time, then the SPU's samples.
+static void CountedFrame(void) {
+    short samples[2 * 900];
+    unsigned count;
+    if (GetVideoMode() == MODE_PAL) {
+        counted_us += 20000;
+        counted_samples_owed += PSYZ_SPU_SAMPLE_RATE * 1200;
+    } else {
+        counted_us += 16683;
+        if (++counted_us_thirds == 3) {
+            counted_us_thirds = 0;
+            counted_us++;
+        }
+        counted_samples_owed += PSYZ_SPU_SAMPLE_RATE * 1001;
+    }
+    counted_frames++;
+    count = counted_samples_owed / 60000;
+    counted_samples_owed %= 60000;
+    Psyz_KernelPoll(); // the timers the frame brought due, then its samples
+    Psyz_SpuPullSamples(samples, (int)count);
+}
+
 void Psyz_KernelVBlank(void) {
+    if (clock_counted) {
+        CountedFrame();
+    }
     Psyz_KernelPoll();
     LatchLine(IRQ_VBLANK);
 }
+
+void Psyz_ClockSetCounted(void) {
+    KernelInit();
+    KernelLock();
+    clock_counted = 1;
+    irq_thread_state = -1; // polled: the timers come due in VSync
+    KernelUnlock();
+}
+
+int Psyz_ClockIsCounted(void) { return clock_counted; }
+
+unsigned int Psyz_ClockFrames(void) { return counted_frames; }
 
 void PS1_EnterCriticalSection(void) {
     if (OwnsKernel()) {
@@ -520,7 +583,7 @@ static void CounterRestart(RootCounter* c, uint32_t now_us) {
 static int ServiceTimers(uint32_t* deadline_us) {
     int triggered = 0;
     KernelLock();
-    uint32_t now = Psyz_OsNowUs();
+    uint32_t now = NowUs();
     in_interrupt = 1;
     for (int i = 0; i < LEN(counters); i++) {
         RootCounter* c = &counters[i];
@@ -544,6 +607,29 @@ static int ServiceTimers(uint32_t* deadline_us) {
             triggered = 1;
         }
     }
+    for (int i = 0; i < LEN(devices); i++) {
+        DeviceTimer* d = &devices[i];
+        if (!d->period_us) {
+            continue;
+        }
+        if ((int32_t)(now - d->next_us) > MAX_CATCHUP_US) {
+            d->next_us = now; // the interrupts of a longer host stall are lost
+        }
+        while (d->period_us && IsDue(d->next_us, now)) {
+            d->next_us += d->period_us;
+            d->frac_acc += d->period_frac;
+            if (d->frac_acc >= d->rate_hz) {
+                d->frac_acc -= d->rate_hz;
+                d->next_us++;
+            }
+            d->tick();
+        }
+        if (d->period_us &&
+            (!triggered || (int32_t)(d->next_us - *deadline_us) < 0)) {
+            *deadline_us = d->next_us;
+            triggered = 1;
+        }
+    }
     in_interrupt = 0;
     AtomicStore(
         &poll_deadline_us, (long)(triggered ? *deadline_us : now + INT32_MAX));
@@ -559,7 +645,7 @@ static void IrqThread(void) {
             Psyz_OsBellWait(bell_irq, PSYZ_OS_FOREVER);
             continue;
         }
-        int32_t left = (int32_t)(deadline - Psyz_OsNowUs());
+        int32_t left = (int32_t)(deadline - NowUs());
         if (left > 0) {
             Psyz_OsBellWait(bell_irq, (uint32_t)left);
         }
@@ -577,7 +663,7 @@ static void StartIrqThread(void) {
 void Psyz_KernelPoll(void) {
     uint32_t deadline;
     if (!irq_thread_state || OwnsKernel() ||
-        !IsDue((uint32_t)AtomicLoad(&poll_deadline_us), Psyz_OsNowUs())) {
+        !IsDue((uint32_t)AtomicLoad(&poll_deadline_us), NowUs())) {
         return;
     }
     ServiceTimers(&deadline);
@@ -605,11 +691,36 @@ long SetRCnt(long spec, unsigned short target, long mode) {
     }
     c->ticks_per_us_q15 = clock / 15625 * 512 + clock % 15625 * 512 / 15625;
     c->irq = (mode & RCntMdINTR) != 0;
-    CounterRestart(c, Psyz_OsNowUs());
+    CounterRestart(c, NowUs());
     AtomicStore(&poll_deadline_us, (long)c->last_us);
     KernelUnlock();
     Psyz_OsBellRing(bell_irq);
     return 1;
+}
+
+void Psyz_KernelSetDeviceRate(
+    int device, unsigned int rate_hz, void (*tick)(void)) {
+    if (device < 0 || device >= LEN(devices)) {
+        return;
+    }
+    StartIrqThread();
+    KernelLock();
+    DeviceTimer* d = &devices[device];
+    if (!rate_hz) {
+        d->period_us = 0;
+    } else {
+        if (!d->period_us) {
+            d->next_us = NowUs() + 1000000 / rate_hz;
+            d->frac_acc = 0;
+        }
+        d->rate_hz = rate_hz;
+        d->period_us = 1000000 / rate_hz;
+        d->period_frac = 1000000 % rate_hz;
+        d->tick = tick;
+        AtomicStore(&poll_deadline_us, (long)NowUs());
+    }
+    KernelUnlock();
+    Psyz_OsBellRing(bell_irq);
 }
 
 long GetRCnt(long spec) {
@@ -621,7 +732,7 @@ long GetRCnt(long spec) {
     RootCounter* c = &counters[i];
     long value = 0;
     if (c->period_us) {
-        uint32_t phase = (Psyz_OsNowUs() - c->last_us) % c->period_us;
+        uint32_t phase = (NowUs() - c->last_us) % c->period_us;
         uint32_t ticks = phase * c->ticks_per_us_q15 >> 15;
         value = (long)(ticks < c->target ? ticks : c->target - 1);
     }
@@ -635,7 +746,7 @@ long ResetRCnt(long spec) {
         return 0;
     }
     KernelLock();
-    CounterRestart(&counters[i], Psyz_OsNowUs());
+    CounterRestart(&counters[i], NowUs());
     AtomicStore(&poll_deadline_us, (long)counters[i].last_us);
     KernelUnlock();
     Psyz_OsBellRing(bell_irq);

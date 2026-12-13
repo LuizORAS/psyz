@@ -540,11 +540,23 @@ ZTEST(libcd, responses_stay_inside_the_caller_result_buffer) {
     }
 }
 
+// Waits for the drive's next interrupt of the read, then pauses the drive, so
+// the sector it gave stays in its buffer while the test reads it.
+static int ready_then_pause(u_char* result) {
+    int intr = CdReady(0, result);
+    CdControlB(CdlPause, NULL, NULL);
+    return intr;
+}
+
 ZTEST(libcd, data_read_returns_header_then_payload) {
+    static const u_char zeros[16];
     unsigned char expected[SECTOR_SIZE];
+    u_char mode = CdlModeSize1;
     u_char r[8];
     u_char header[12];
     u_char payload[2048];
+    u_char rest[SECTOR_SIZE - 24 - 2048];
+    u_char past[16];
     load_cue_data(4);
     build_data_sector(expected, 0);
 
@@ -552,26 +564,38 @@ ZTEST(libcd, data_read_returns_header_then_payload) {
     zprintf("idle before any read command\n");
     zexpect_s32_eq(CdlNoIntr, CdReady(1, r));
 
+    CdControlB(CdlSetmode, &mode, NULL);
     start_read_at(0);
     memset(r, 0xCC, sizeof(r));
-    zassert_s32_eq(CdlDataReady, CdReady(1, r));
+    zassert_s32_eq(CdlDataReady, ready_then_pause(r));
     zprintf("stat byte must carry the read bit\n");
     zexpect_s32_ne(0, r[0] & CdlStatRead);
 
     memset(header, 0xCC, sizeof(header));
     zassert_s32_ne(0, CdGetSector(header, sizeof(header) / 4));
-    zprintf("first read must expose the header/subheader at offset 12\n");
+    zprintf("with CdlModeSize1 the sector starts at its header, offset 12\n");
     zexpect_u8array_eq(expected + 12, header, sizeof(header));
 
     memset(payload, 0xCC, sizeof(payload));
     zassert_s32_ne(0, CdGetSector(payload, sizeof(payload) / 4));
-    zprintf("second read must expose the user payload at offset 24\n");
+    zprintf("then comes the user payload at offset 24\n");
     zexpect_u8array_eq(expected + 24, payload, sizeof(payload));
 
-    zprintf("a consumed sector must not be handed out again\n");
-    zexpect_s32_eq(0, CdGetSector(payload, sizeof(payload) / 4));
+    zassert_s32_ne(0, CdGetSector(rest, sizeof(rest) / 4));
+    zprintf("then the rest of the sector's 2340 bytes\n");
+    zexpect_u8array_eq(expected + 24 + 2048, rest, sizeof(rest));
+
+    memset(past, 0xCC, sizeof(past));
+    zassert_s32_ne(0, CdGetSector(past, sizeof(past) / 4));
+    zprintf("past the sector's end the buffer reads 0\n");
+    zexpect_u8array_eq(zeros, past, sizeof(past));
+
+    zprintf("CdReady takes a sector once\n");
+    zexpect_s32_eq(CdlNoIntr, CdReady(1, NULL));
 
     CdControlB(CdlStop, NULL, NULL);
+    mode = 0;
+    CdControlB(CdlSetmode, &mode, NULL);
 }
 
 ZTEST(libcd, data_read_advances_through_sectors) {
@@ -581,27 +605,34 @@ ZTEST(libcd, data_read_advances_through_sectors) {
 
     for (sector = 1; sector < 4; ++sector) {
         unsigned char expected[SECTOR_SIZE];
-        u_char header[12];
+        u_char loc[8];
         u_char payload[2048];
         build_data_sector(expected, sector);
 
         zprintf("sector %d\n", sector);
-        zassert_s32_eq(CdlDataReady, CdReady(1, NULL));
-
-        zassert_s32_ne(0, CdGetSector(header, sizeof(header) / 4));
-        zprintf("header of sector %d\n", sector);
-        zexpect_u8array_eq(expected + 12, header, sizeof(header));
+        zassert_s32_eq(CdlDataReady, CdReady(0, NULL));
 
         zassert_s32_ne(0, CdGetSector(payload, sizeof(payload) / 4));
-        zprintf("payload of sector %d\n", sector);
+        zprintf(
+            "without CdlModeSize1 sector %d starts at its payload\n", sector);
         zexpect_u8array_eq(expected + 24, payload, sizeof(payload));
+
+        zassert_s32_ne(0, CdControlB(CdlGetlocL, NULL, loc));
+        zprintf("CdlGetlocL gives the header of sector %d\n", sector);
+        zexpect_u8array_eq(expected + 12, loc, sizeof(loc));
     }
+
+    zprintf("past the disc's last sector the read ends\n");
+    zexpect_s32_eq(CdlDataEnd, CdReady(0, NULL));
+    zexpect_s32_eq(0, CdStatus() & CdlStatRead);
 
     CdControlB(CdlStop, NULL, NULL);
 }
 
 ZTEST(libcd, data_read_uses_the_read_callback) {
     unsigned char expected[SECTOR_SIZE];
+    u_char mode = CdlModeSize1;
+    u_char r[8];
     u_char header[12];
     u_char payload[2048];
     int i;
@@ -610,8 +641,9 @@ ZTEST(libcd, data_read_uses_the_read_callback) {
     g_read_cb_fails = 0;
     Psyz_CdSetReadCB(fake_read_cb);
 
+    CdControlB(CdlSetmode, &mode, NULL);
     start_read_at(2);
-    zassert_s32_eq(CdlDataReady, CdReady(1, NULL));
+    zassert_s32_eq(CdlDataReady, ready_then_pause(NULL));
     zexpect_s32_eq(1, g_read_cb_calls);
     zexpect_u32_eq(2u, g_read_cb_last_sector);
     zexpect_u32_eq(SECTOR_SIZE, g_read_cb_last_size);
@@ -628,20 +660,34 @@ ZTEST(libcd, data_read_uses_the_read_callback) {
 
     g_read_cb_fails = 1;
     start_read_at(0);
-    zexpect_s32_eq(CdlDiskError, CdReady(1, NULL));
+    memset(r, 0, sizeof(r));
+    zprintf("a sector the read callback cannot give is a disk error\n");
+    zexpect_s32_eq(CdlDiskError, CdReady(0, r));
+    zexpect_s32_ne(0, r[0] & CdlStatError);
+    zprintf("which ends the read\n");
+    zexpect_s32_eq(0, CdStatus() & CdlStatRead);
 
     CdControlB(CdlStop, NULL, NULL);
+    mode = 0;
+    CdControlB(CdlSetmode, &mode, NULL);
     Psyz_CdSetReadCB(NULL);
 }
 
-ZTEST(libcd, readn_in_rt_mode_leaves_the_data_path_idle) {
+// CdlModeRT sends the audio sectors to the ADPCM decoder alone: a data
+// sector still reaches the program, as a movie's video sectors do.
+ZTEST(libcd, readn_in_rt_mode_gives_data_sectors) {
+    unsigned char expected[SECTOR_SIZE];
     u_char mode = CdlModeRT;
+    u_char payload[2048];
     load_cue_data(4);
+    build_data_sector(expected, 0);
 
     CdControlB(CdlSetmode, &mode, NULL);
     start_read_at(0);
 
-    zexpect_s32_eq(CdlNoIntr, CdReady(1, NULL));
+    zassert_s32_eq(CdlDataReady, ready_then_pause(NULL));
+    zassert_s32_ne(0, CdGetSector(payload, sizeof(payload) / 4));
+    zexpect_u8array_eq(expected + 24, payload, sizeof(payload));
 
     CdControlB(CdlStop, NULL, NULL);
     mode = 0;
@@ -809,29 +855,14 @@ ZTEST(libcd_playback, cdda_playback) {
     }
 }
 
-ZTEST(libcd_playback, xa_playback) {
-    // Each MODE2/2352 XA Form2 sector decodes to 18*4*28 = 2016 stereo frames
-    // at 37800 Hz, which yields 2016 * 44100/37800 = 2352 output frames at
-    // 44100 Hz. 16 sectors -> ~37632 output frames.
-    const int kSectors = 16;
-    const int frame_count = 37632;
-    // Skip the first 64 frames where the Hermite ring is filling and the
-    // resampler is settling toward the DC plateau.
-    const int kSettle = 64;
-    unsigned short* sample;
-    unsigned char* raw;
+// Starts an XA read of the mounted sectors from the first and waits until the
+// drive has read them all: an audio sector the filter takes goes to the
+// decoder, never to the program, so the read raises nothing until the disc's
+// end. The SDL audio thread stays paused, and the test then takes the decoded
+// audio in one pull.
+static void xa_read_all(void) {
     u_char param[8];
     CdlLOC loc;
-    short* out;
-    int i;
-    sample = test_calloc(kSectors * 2352 / 2, sizeof(unsigned short));
-    raw = (unsigned char*)sample;
-    for (i = 0; i < kSectors; i++) {
-        build_xa_sector(raw + i * 2352, i);
-    }
-    mount_bin_cue_pair(sample, kSectors * 2352 / 2, "MODE2/2352");
-
-    // Initialize CD and audio systems
     CdReset(1);
 
     // Set XA-ADPCM mode at double-speed with channel filtering enabled.
@@ -846,23 +877,44 @@ ZTEST(libcd_playback, xa_playback) {
     CdIntToPos(0, &loc);
     CdControl(CdlSetloc, (u_char*)&loc, NULL);
 
-    // Stop the SDL audio thread from pulling samples and take the lock so we
-    // drive Psyz_SpuPullSamples deterministically and avoid race conditions.
     Psyz_AudioPause();
-    Psyz_AudioLock();
-
-    // Kick off XA-ADPCM streaming.
     CdControl(CdlReadN, NULL, NULL);
+    zprintf("an XA read raises nothing until the disc's end\n");
+    zassert_s32_eq(CdlDataEnd, CdReady(0, NULL));
+}
 
+ZTEST(libcd_playback, xa_playback) {
+    // Each MODE2/2352 XA Form2 sector decodes to 18*4*28 = 2016 stereo frames
+    // at 37800 Hz, which yields 2016 * 44100/37800 = 2352 output frames at
+    // 44100 Hz. 16 sectors -> ~37632 output frames.
+    const int kSectors = 16;
+    const int frame_count = 37632;
+    // Skip the first 64 frames where the Hermite ring is filling and the
+    // resampler is settling toward the DC plateau, and the last 64, which
+    // wait for input past the 16 sectors.
+    const int kSettle = 64;
+    unsigned short* sample;
+    unsigned char* raw;
+    short* out;
+    int i;
+    sample = test_calloc(kSectors * 2352 / 2, sizeof(unsigned short));
+    raw = (unsigned char*)sample;
+    for (i = 0; i < kSectors; i++) {
+        build_xa_sector(raw + i * 2352, i);
+    }
+    mount_bin_cue_pair(sample, kSectors * 2352 / 2, "MODE2/2352");
+
+    xa_read_all();
+
+    // Take the lock so we drive Psyz_SpuPullSamples deterministically.
+    Psyz_AudioLock();
     out = test_calloc(frame_count * 2, sizeof(short));
     Psyz_SpuPullSamples(out, frame_count);
-
-    // Reverse Psyz_AudioLock
     Psyz_AudioUnlock();
 
     // Each XA sample decodes to 0x1000 -> after cd_vol (0x3FFF >> 15) and
     // main_vol (0x3FFF >> 14) the steady-state output is 0x07FE per channel.
-    for (i = kSettle; i < frame_count; ++i) {
+    for (i = kSettle; i < frame_count - kSettle; ++i) {
         if (out[i * 2 + 0] != 0x07FE) {
             zprintf("frame %d left channel unexpected value\n", i);
         }
@@ -880,7 +932,6 @@ ZTEST(libcd_playback, data_read_interrupts_xa_playback) {
     unsigned short* sample;
     unsigned char* raw;
     u_char param[8];
-    CdlLOC loc;
     short* out;
     short* drain;
     bool streaming = false;
@@ -892,23 +943,12 @@ ZTEST(libcd_playback, data_read_interrupts_xa_playback) {
     }
     mount_bin_cue_pair(sample, kSectors * 2352 / 2, "MODE2/2352");
 
-    CdReset(1);
+    xa_read_all();
 
-    param[0] = CdlModeSpeed | CdlModeRT | CdlModeSF;
-    CdControlB(CdlSetmode, param, NULL);
-    param[0] = 1;
-    param[1] = 0;
-    CdControlB(CdlSetfilter, param, NULL);
-
-    CdIntToPos(0, &loc);
-    CdControl(CdlSetloc, (u_char*)&loc, NULL);
-
-    Psyz_AudioPause();
     Psyz_AudioLock();
-
     out = test_calloc(kFrames * 2, sizeof(short));
-    CdControl(CdlReadN, NULL, NULL);
     Psyz_SpuPullSamples(out, kFrames);
+    Psyz_AudioUnlock();
 
     for (i = 0; i < kFrames * 2; i++) {
         if (out[i] != 0) {
@@ -922,8 +962,9 @@ ZTEST(libcd_playback, data_read_interrupts_xa_playback) {
     param[0] = CdlModeSpeed;
     CdControlB(CdlSetmode, param, NULL);
     CdControl(CdlReadN, NULL, NULL);
-    zassert_s32_eq(CdlDataReady, CdReady(1, NULL));
+    zassert_s32_eq(CdlDataReady, ready_then_pause(NULL));
 
+    Psyz_AudioLock();
     drain = test_calloc(4096 * 2, sizeof(short));
     Psyz_SpuPullSamples(drain, 4096);
 
@@ -941,22 +982,21 @@ ZTEST(libcd_playback, data_read_interrupts_xa_playback) {
     }
 }
 
-ZTEST(libcd_playback, xa_filtered_stream_ends_in_silence) {
-    // Mirrors back-to-back voice clips: a short clip in file 1, the next clip
-    // in file 2, then unrelated audio that happens to reuse file 1 further
-    // into the disc. Once file 1 runs out the filter rejects every sector, so
-    // hardware goes silent instead of jumping to the later file 1 sectors.
+ZTEST(libcd_playback, xa_filter_takes_its_file_alone) {
+    // A short clip in file 1, the next clip in file 2, then unrelated audio
+    // that reuses file 1 further into the disc. The drive reads every sector
+    // and the filter on file 1 gives the decoder the 8 sectors of the clip and
+    // the 8 later ones, and nothing of file 2: while the drive reads file 2,
+    // a player that pulls the audio as it comes hears silence.
     const int kClip = 8;
     const int kOther = 128;
     const int kLater = 8;
     const int kSectors = kClip + kOther + kLater;
-    const int kClipFrames = kClip * 2352; // output frames at 44100 Hz
-    const int frame_count = kClipFrames * 3;
+    const int kTakenFrames = (kClip + kLater) * 2352; // output at 44100 Hz
+    const int frame_count = kTakenFrames + kClip * 2352;
     const int kSettle = 64;
     unsigned short* sample;
     unsigned char* raw;
-    u_char param[8];
-    CdlLOC loc;
     short* out;
     int i;
     sample = test_calloc(kSectors * 2352 / 2, sizeof(unsigned short));
@@ -967,37 +1007,23 @@ ZTEST(libcd_playback, xa_filtered_stream_ends_in_silence) {
     }
     mount_bin_cue_pair(sample, kSectors * 2352 / 2, "MODE2/2352");
 
-    CdReset(1);
+    xa_read_all();
 
-    param[0] = CdlModeSpeed | CdlModeRT | CdlModeSF;
-    CdControlB(CdlSetmode, param, NULL);
-    param[0] = 1;
-    param[1] = 0;
-    CdControlB(CdlSetfilter, param, NULL);
-
-    CdIntToPos(0, &loc);
-    CdControl(CdlSetloc, (u_char*)&loc, NULL);
-
-    Psyz_AudioPause();
     Psyz_AudioLock();
-
-    CdControl(CdlReadN, NULL, NULL);
-
     out = test_calloc(frame_count * 2, sizeof(short));
     Psyz_SpuPullSamples(out, frame_count);
-
     Psyz_AudioUnlock();
 
-    for (i = kSettle; i < kClipFrames - kSettle; ++i) {
+    for (i = kSettle; i < kTakenFrames - kSettle; ++i) {
         if (out[i * 2 + 0] != 0x07FE || out[i * 2 + 1] != 0x07FE) {
-            zprintf("clip frame %d unexpected value\n", i);
+            zprintf("frame %d of file 1 unexpected value\n", i);
         }
         zassert_s16_eq(0x07FE, out[i * 2 + 0]);
         zassert_s16_eq(0x07FE, out[i * 2 + 1]);
     }
-    for (i = kClipFrames + kSettle; i < frame_count; ++i) {
+    for (i = kTakenFrames + kSettle; i < frame_count; ++i) {
         if (out[i * 2 + 0] != 0 || out[i * 2 + 1] != 0) {
-            zprintf("frame %d played audio past the end of the clip\n", i);
+            zprintf("frame %d played audio the filter rejects\n", i);
         }
         zassert_s16_eq(0, out[i * 2 + 0]);
         zassert_s16_eq(0, out[i * 2 + 1]);

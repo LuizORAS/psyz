@@ -12,6 +12,8 @@ static struct {
 static int mdec_servicing;
 
 u32 Psyz_DmaReadControl(void) { return _dma_dpcr; }
+
+void Psyz_DmaComplete(PsyzDmaChannel ch) { Psyz_KernelDmaComplete(ch); }
 void Psyz_DmaWriteControl(u32 value) { _dma_dpcr = value; }
 
 u_long Psyz_DmaRead(PsyzDmaChannel ch, unsigned offset) {
