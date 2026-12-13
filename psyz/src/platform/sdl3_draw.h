@@ -1,6 +1,9 @@
 #ifndef SDL3_DRAW_H
 #define SDL3_DRAW_H
 
+// A renderer that defines SDL3_DRAW_SOFTWARE gives these to the software
+// rasterizer while its `headless` is set.
+
 static unsigned draw_grid_source_width = 1;
 static unsigned draw_grid_target_width = 1;
 
@@ -10,6 +13,11 @@ static float GetDrawGridXScale(void) {
 
 int Draw_SetHorizontalGrid(
     unsigned int source_width, unsigned int target_width) {
+#ifdef SDL3_DRAW_SOFTWARE
+    if (headless) {
+        return software_rasterizer.horizontal_grid(source_width, target_width);
+    }
+#endif
     if (source_width == 0 || target_width == 0) {
         return -1;
     }
@@ -156,6 +164,12 @@ static int SubtractGroupEnd(int start, int run_end) {
 }
 
 void Draw_SetTexpageMode(ParamDrawTexpageMode* p) {
+#ifdef SDL3_DRAW_SOFTWARE
+    if (headless) {
+        software_rasterizer.texpage_mode(p);
+        return;
+    }
+#endif
     // implements SetDrawMode, SetDrawEnv
     unsigned short mode = *(u_short*)p;
     SetDither((mode & 0x200) ? 1 : 0);
@@ -172,6 +186,12 @@ void Draw_SetTexpageMode(ParamDrawTexpageMode* p) {
 }
 void Draw_SetTextureWindow(unsigned int mask_x, unsigned int mask_y,
                            unsigned int off_x, unsigned int off_y) {
+#ifdef SDL3_DRAW_SOFTWARE
+    if (headless) {
+        software_rasterizer.texture_window(mask_x, mask_y, off_x, off_y);
+        return;
+    }
+#endif
     mask_x &= 0x1F;
     mask_y &= 0x1F;
     cur_twin = TWIN_PACK(
@@ -180,6 +200,12 @@ void Draw_SetTextureWindow(unsigned int mask_x, unsigned int mask_y,
         (unsigned char)((off_y & mask_y) * 8));
 }
 void Draw_SetMask(int bit0, int bit1) {
+#ifdef SDL3_DRAW_SOFTWARE
+    if (headless) {
+        software_rasterizer.mask(bit0, bit1);
+        return;
+    }
+#endif
     if (bit0 || bit1) {
         NOT_IMPLEMENTED;
     }

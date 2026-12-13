@@ -1161,6 +1161,8 @@ unsigned char* Psyz_VideoAllocCapturedFrame(int* w, int* h) {
     return out;
 }
 
+int Psyz_VideoSetHeadless(void) { return -1; }
+
 unsigned char* Psyz_VideoAllocVramDump(int* w, int* h) {
     // TODO feasibility of returning the edram pointer directly?
     if (!is_init && !InitPlatform()) {

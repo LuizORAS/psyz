@@ -1,4 +1,6 @@
 #include <psyz.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "ztest.h"
 
@@ -21,6 +23,23 @@ static void ps1_init(void) {
 }
 #endif
 
+// "--software" runs the suite on the software rasterizer, with no window: a
+// test of what only the GPU renderer does skips the "software" target.
+static int TakeSoftwareOption(int argc, char** argv) {
+    int i, n = 1;
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--software")) {
+            argv[n++] = argv[i];
+        } else if (Psyz_VideoSetHeadless() < 0) {
+            fprintf(stderr, "--software: no software rasterizer\n");
+            return -1;
+        } else {
+            ztest_add_tag("software");
+        }
+    }
+    return n;
+}
+
 int main(int argc, char** argv) {
     int rc;
 #ifdef __psx__
@@ -37,6 +56,10 @@ int main(int argc, char** argv) {
     setenv("SDL_VIDEODRIVER", "offscreen", 0);
     setenv("SDL_AUDIO_DRIVER", "dummy", 0);
 #endif
+    argc = TakeSoftwareOption(argc, argv);
+    if (argc < 0) {
+        return 1;
+    }
     rc = ztest_main(argc, argv);
 #ifdef __psx__
     // Leaves the GPU and interrupts quiet so the next upload does not fault.

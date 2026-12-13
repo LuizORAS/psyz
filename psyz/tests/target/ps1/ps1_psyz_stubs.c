@@ -301,6 +301,8 @@ zimage zimage_frontbuffer(void) {
     return img;
 }
 
+int Psyz_VideoSetHeadless(void) { return -1; }
+
 unsigned char* Psyz_VideoAllocCapturedFrame(int* w, int* h) {
     zimage img = zimage_frontbuffer();
     if (img.data == 0) {

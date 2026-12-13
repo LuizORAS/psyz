@@ -30,6 +30,7 @@ ifeq ($(UNAME_S),Linux)
 else
 	$(ZTEST_RUN) native --exe tests/build/sdl3-gpu-hw/psyz_tests --workdir tests $(RUNNER_ARGS)
 endif
+	$(ZTEST_RUN) native --exe tests/build/sdl3-gpu-hw/psyz_tests --workdir tests --filter='gpu::*,rgb24::*,native::*' $(RUNNER_ARGS) -- --software
 
 ifneq ($(UNAME_S),Darwin)
 	@mkdir -p tests/build/sdl3-gl-sw

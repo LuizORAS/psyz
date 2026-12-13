@@ -293,6 +293,18 @@ int Psyz_VideoVSync(int mode);
 int Psyz_VideoStats(PsyzVideoStats* stats);
 
 /**
+ * @brief Draw in software, with no window
+ *
+ * The software rasterizer draws every command into a VRAM of its own and
+ * nothing is presented: a program that runs without a display reads its
+ * frames with Psyz_VideoAllocCapturedFrame. Call it before the first draw.
+ *
+ * @return 0 on success, -1 when a window is already open or the renderer has
+ * no software rasterizer
+ */
+int Psyz_VideoSetHeadless(void);
+
+/**
  * @brief Get frame output as a byte array
  *
  * This function is very slow.

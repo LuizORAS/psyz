@@ -9,6 +9,12 @@
 #include "../internal.h"
 #include <SDL3/SDL.h>
 #include "sdl3_common.h"
+#include "rasterizer.h"
+
+// Set by Psyz_VideoSetHeadless: the software rasterizer draws every command
+// into a VRAM of its own, and no window opens.
+static bool headless;
+#define SDL3_DRAW_SOFTWARE
 #include "sdl3_draw.h"
 #include "rgb24.h"
 static bool display_rgb24;
@@ -454,6 +460,9 @@ static bool CreateGpuResources(void) {
 }
 
 bool InitPlatform(void) {
+    if (headless) {
+        return false; // no window and no GPU device
+    }
     if (is_platform_initialized) {
         return is_platform_init_successful;
     }
@@ -1312,7 +1321,52 @@ static unsigned char* AllocRgb888Region(
     return pixels;
 }
 
+int Psyz_VideoSetHeadless(void) {
+    if (sdl3_window) {
+        return -1;
+    }
+    headless = true;
+    SoftwareRasterizer_Reset();
+    // The frame limiter's clock, which InitPlatform starts with a window
+    // (Sdl3Common_TimingInit, which also asks the monitor's rate).
+    perf_frequency = SDL_GetPerformanceFrequency();
+    last_frame_time = SDL_GetPerformanceCounter();
+    frame_deadline = finish_time = last_frame_time;
+    last_vsync_us = (Uint32)(SDL_GetTicksNS() / 1000);
+    return 0;
+}
+
+// A rectangle of the software rasterizer's VRAM as RGB888, wrapping at its
+// edges.
+static unsigned char* AllocSoftwareRegion(int x, int y, int w, int h) {
+    const u16* vram = SoftwareRasterizer_GetVram();
+    unsigned char* pixels = malloc((size_t)w * h * 3);
+    unsigned char* dst = pixels;
+    if (!pixels) {
+        return NULL;
+    }
+    for (int row = 0; row < h; row++) {
+        const u16* line = vram + ((y + row) % VRAM_H) * VRAM_W;
+        for (int col = 0; col < w; col++) {
+            u16 v = line[(x + col) % VRAM_W];
+            dst[0] = color_5to8(v & 0x1F);
+            dst[1] = color_5to8((v >> 5) & 0x1F);
+            dst[2] = color_5to8((v >> 10) & 0x1F);
+            dst += 3;
+        }
+    }
+    return pixels;
+}
+
 unsigned char* Psyz_VideoAllocCapturedFrame(int* w, int* h) {
+    if (headless) {
+        *w = display_size.x;
+        *h = display_size.y;
+        return display_rgb24
+                   ? AllocRgb24Region(display_area.x, display_area.y, *w, *h)
+                   : AllocSoftwareRegion(
+                         display_area.x, display_area.y, *w, *h);
+    }
     VideoLayout layout = ResolveVideoLayout();
     int fb_index = layout.native && !display_rgb24 && device
                        ? FindFbByOrigin(display_area.x, display_area.y)
@@ -1333,6 +1387,11 @@ unsigned char* Psyz_VideoAllocCapturedFrame(int* w, int* h) {
 }
 
 unsigned char* Psyz_VideoAllocVramDump(int* w, int* h) {
+    if (headless) {
+        *w = VRAM_W;
+        *h = VRAM_H;
+        return AllocSoftwareRegion(0, 0, VRAM_W, VRAM_H);
+    }
     SyncCanvasesForRead();
     *w = VRAM_W;
     *h = VRAM_H;
@@ -1413,6 +1472,11 @@ void Draw_DisplayEnable(unsigned int on) {
 }
 
 void Draw_DisplayArea(unsigned int x, unsigned int y) {
+    if (headless) {
+        display_area.x = (int)x;
+        display_area.y = (int)y;
+        return;
+    }
     if (display_area.x != (int)x || display_area.y != (int)y)
         rgb24_dirty = true;
     display_area.x = (int)x;
@@ -1482,6 +1546,9 @@ void Draw_SetDisplayMode(DisplayMode* mode) {
 }
 
 int Draw_ExequeSync() {
+    if (headless) {
+        return software_rasterizer.exeque_sync();
+    }
     if (!n_readbacks) {
         return 0;
     }
@@ -1510,6 +1577,9 @@ int Draw_ExequeSync() {
 // optimization to avoid sampling the VRAM on an untextured batch draw
 static bool batch_has_texture = false;
 int Draw_PushPrim(u_long* packets, int max_len) {
+    if (headless) {
+        return software_rasterizer.push_prim(packets, max_len);
+    }
     int len = max_len;
     int code = (int)(*packets >> 24) & 0xFF;
     bool isPoly = !(code & 0x40);
@@ -1782,15 +1852,27 @@ int Draw_PushPrim(u_long* packets, int max_len) {
 }
 
 void Draw_SetAreaStart(int x, int y) {
+    if (headless) {
+        software_rasterizer.area_start(x, y);
+        return;
+    }
     draw_area_start.x = x;
     draw_area_start.y = y;
 }
 void Draw_SetAreaEnd(int x, int y) {
+    if (headless) {
+        software_rasterizer.area_end(x, y);
+        return;
+    }
     draw_area_end.x = x;
     draw_area_end.y = y;
     UpdateScissor();
 }
 void Draw_SetOffset(int x, int y) {
+    if (headless) {
+        software_rasterizer.offset(x, y);
+        return;
+    }
     Draw_FlushBuffer();
 
     x = x % VRAM_W;
@@ -1800,6 +1882,10 @@ void Draw_SetOffset(int x, int y) {
 }
 
 void Draw_ClearImage(PS1_RECT* rect, u_char r, u_char g, u_char b) {
+    if (headless) {
+        software_rasterizer.clear_image(rect, r, g, b);
+        return;
+    }
     if (rect->w == 0 || rect->h == 0) {
         return;
     }
@@ -1840,6 +1926,10 @@ static void UploadVramPart(const PS1_RECT* rect, SDL_Rect clip) {
 }
 
 void Draw_LoadImage(PS1_RECT* rect, u_long* p) {
+    if (headless) {
+        software_rasterizer.load_image(rect, p);
+        return;
+    }
     if (rect->w <= 0 || rect->h <= 0) {
         return;
     }
@@ -1893,6 +1983,10 @@ void Draw_LoadImage(PS1_RECT* rect, u_long* p) {
 }
 
 void Draw_StoreImage(PS1_RECT* rect, u_long* p) {
+    if (headless) {
+        software_rasterizer.store_image(rect, p);
+        return;
+    }
     if (rect->w == 0 || rect->h == 0) {
         return;
     }
@@ -1946,6 +2040,10 @@ void Draw_StoreImage(PS1_RECT* rect, u_long* p) {
 }
 
 void Draw_MoveImage(PS1_RECT* rect, unsigned int x, unsigned int y) {
+    if (headless) {
+        software_rasterizer.move_image(rect, x, y);
+        return;
+    }
     if (rect->x == x && rect->y == y) {
         return;
     }
@@ -2023,6 +2121,10 @@ void Draw_MoveImage(PS1_RECT* rect, unsigned int x, unsigned int y) {
 }
 
 void Draw_ResetBuffer(void) {
+    if (headless) {
+        software_rasterizer.reset_buffer();
+        return;
+    }
     n_vertices = 0;
     n_indices = 0;
     vertex_cur = vertex_buf;
@@ -2031,6 +2133,10 @@ void Draw_ResetBuffer(void) {
 }
 
 void Draw_FlushBuffer(void) {
+    if (headless) {
+        software_rasterizer.flush_buffer();
+        return;
+    }
     if (n_vertices == 0) {
         return;
     }

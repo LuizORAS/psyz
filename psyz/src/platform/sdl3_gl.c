@@ -1092,6 +1092,8 @@ unsigned char* Psyz_VideoAllocVramDump(int* w, int* h) {
 
 unsigned Psyz_VideoGetInternalResolution(void) { return internal_res; }
 
+int Psyz_VideoSetHeadless(void) { return -1; }
+
 int Psyz_VideoSetInternalResolution(unsigned multiplier) {
     if (multiplier > PSYZ_INTERNAL_RES_MAX) {
         WARNF("internal resolution %dx exceeds maximum value of %dx",

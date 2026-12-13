@@ -378,7 +378,7 @@ static const zimage_cmp* NvCmp(void) {
 ZTEST_SETUP(native) {
     RECT vram = {0, 0, 1024, 512};
     int i;
-    zskip_targets("ps1");
+    zskip_targets("ps1;software"); // no canvas past the framebuffer
     Psyz_VideoSetDitheringMode(PSYZ_DITHER_OFF);
     Psyz_VideoSetInternalResolution(1);
     ResetGraph(0);

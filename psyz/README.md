@@ -24,6 +24,8 @@ make test-android
 The tests are written with [ztest](../ztest/README.md). Pass options straight to the runner, for example
 `python3 ../ztest/zrunner.py native --exe tests/build/sdl3-gpu-hw/psyz_tests --workdir tests --filter='gpu::*'`.
 When an image comparison fails, the frame is written to `tests/expected/<name>.<target>.actual.png`.
+After `--`, `--software` runs the suite on the software rasterizer, with no window, as `make test` does for the drawing tests;
+a test of what only the GPU renderer does skips the `software` target.
 
 ### Windows
 
