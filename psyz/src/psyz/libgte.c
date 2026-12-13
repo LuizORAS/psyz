@@ -57,6 +57,7 @@
     R(unsigned int, rgb1) /* cop1 21 */                                        \
     R(unsigned int, rgb2) /* cop1 22 */                                        \
     R(unsigned int, res1) /* cop1 23 (reserved) */                             \
+    R(unsigned int, lzcs) /* cop1 30 leading bits count source */              \
     R(MATRIX, m)          /* cop2 0-7, rotation 3x3 + translation */           \
     R(MATRIX, l1)         /* cop2 8-15 light source 3x3 + bg color */          \
     R(MATRIX, l2)         /* cop2 16-23 light source 3x3 + bg color */         \
@@ -110,6 +111,7 @@ static struct {
 #define RGB1 GTE(rgb1)
 #define RGB2 GTE(rgb2)
 #define RES1 GTE(res1)
+#define LZCS GTE(lzcs)
 #define M GTE(m)
 #define L1 GTE(l1)
 #define L2 GTE(l2)
@@ -3304,6 +3306,25 @@ static void unpack_xy(unsigned int v, short* x, short* y) {
     *y = (short)((v >> 16) & 0xFFFF);
 }
 
+// ORGB's 5 bits of an IR: IR / 0x80, saturated to 0..0x1F.
+static unsigned int orgb_part(int ir) {
+    ir >>= 7;
+    return ir < 0 ? 0 : ir > 0x1F ? 0x1F : (unsigned int)ir;
+}
+
+// LZCR: how many of LZCS's leading bits equal its sign bit, 1 to 32.
+static unsigned int lzcr(unsigned int v) {
+    unsigned int count = 0;
+    if (v & 0x80000000u) {
+        v = ~v;
+    }
+    while (count < 32 && !(v & 0x80000000u)) {
+        v <<= 1;
+        count++;
+    }
+    return count;
+}
+
 unsigned int Psyz_GteDataRead(unsigned idx) {
     switch (idx) {
     case 0:
@@ -3362,6 +3383,13 @@ unsigned int Psyz_GteDataRead(unsigned idx) {
         return (unsigned int)MAC2;
     case 27:
         return (unsigned int)MAC3;
+    case 28: // IRGB reads as ORGB
+    case 29:
+        return orgb_part(IR1) | orgb_part(IR2) << 5 | orgb_part(IR3) << 10;
+    case 30:
+        return LZCS;
+    case 31:
+        return lzcr(LZCS);
     default:
         return 0;
     }
@@ -3456,7 +3484,15 @@ void Psyz_GteDataWrite(unsigned idx, unsigned int v) {
     case 27:
         MAC3 = (int)v;
         break;
-    default:
+    case 28: // IRGB: IR1-3 from its three 5-bit fields
+        IR1 = (short)((v & 0x1F) << 7);
+        IR2 = (short)(((v >> 5) & 0x1F) << 7);
+        IR3 = (short)(((v >> 10) & 0x1F) << 7);
+        break;
+    case 30:
+        LZCS = v;
+        break;
+    default: // ORGB and LZCR are read-only
         break;
     }
 }

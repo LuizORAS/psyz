@@ -182,10 +182,14 @@ INCLUDE_ASM("asm/nonmatchings/libspu/spu", _spu_Fr_);
 
 #ifdef __psyz
 void Psyz_KernelRaise(unsigned int desc, unsigned int spec);
+// The end of _spu_FiDMA, which the DMA's interrupt runs on the PS1: the
+// transfer callback when one is set, the SPU's event otherwise.
 void _spu_DmaDone(void) {
-    if (!_spu_transferCallback) {
-        Psyz_KernelRaise(HwSPU, EvSpCOMP);
+    if (_spu_transferCallback) {
+        _spu_transferCallback();
+        return;
     }
+    Psyz_KernelRaise(HwSPU, EvSpCOMP);
 }
 #endif
 

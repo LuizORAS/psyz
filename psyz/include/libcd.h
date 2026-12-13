@@ -533,6 +533,13 @@ CdlCB CdReadCallback(CdlCB func);
 int CdRead2(long mode);
 
 /**
+ * @brief Get the streaming ring buffer's status
+ *
+ * Counts the ring's free records and the sectors read but not taken yet.
+ */
+void StRingStatus(short* free_sectors, short* over_sectors);
+
+/**
  * @brief Clear streaming ring buffer
  *
  * Clears the streaming ring buffer.

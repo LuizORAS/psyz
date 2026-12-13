@@ -227,6 +227,13 @@ u_long Krom2RawAdd(unsigned short sjis) {
     return (u_long)&krom_font[0];
 }
 
+// The RAM is the program's: there is no size to set.
+void SetMem(unsigned long n) { (void)n; }
+
+// PSY-Z's files are the system's, whose seeks, reads and writes report a
+// failure in their results, so no error waits on an open descriptor.
+int _get_error(int fd) { return fd < 0 ? -1 : 0; }
+
 int psyz_get_errno(void) {
     NOT_IMPLEMENTED;
     return 0;

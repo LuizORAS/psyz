@@ -58,6 +58,7 @@ set(PSYZ_SOURCES
     ../decomp/src/libcd/c_008.c
     ../decomp/src/libcd/c_009.c
     ../decomp/src/libcd/c_010.c
+    ../decomp/src/libcd/c_015.c
     ../decomp/src/libcd/cdread2.c
     ../decomp/src/libcd/cdrom.c
     ../decomp/src/libcd/iso9660.c
@@ -73,6 +74,7 @@ set(PSYZ_SOURCES
     ../decomp/src/libspu/s_grmp.c
     ../decomp/src/libspu/s_gtm.c
     ../decomp/src/libspu/s_gva.c
+    ../decomp/src/libspu/s_gvea.c
     ../decomp/src/libspu/s_gvv.c
     ../decomp/src/libspu/s_i.c
     ../decomp/src/libspu/s_ih.c
@@ -89,6 +91,7 @@ set(PSYZ_SOURCES
     ../decomp/src/libspu/s_n2p.c
     ../decomp/src/libspu/s_q.c
     ../decomp/src/libspu/s_r.c
+    ../decomp/src/libspu/s_rdd.c
     ../decomp/src/libspu/s_rmp.c
     ../decomp/src/libspu/s_sav.c
     ../decomp/src/libspu/s_sca.c
@@ -112,11 +115,13 @@ set(PSYZ_SOURCES
     ../decomp/src/libspu/s_svdr.c
     ../decomp/src/libspu/s_svlsa.c
     ../decomp/src/libspu/s_svp.c
+    ../decomp/src/libspu/s_svrr.c
     ../decomp/src/libspu/s_svrra.c
     ../decomp/src/libspu/s_svsa.c
     ../decomp/src/libspu/s_svsl.c
     ../decomp/src/libspu/s_svsra.c
     ../decomp/src/libspu/s_svv.c
+    ../decomp/src/libspu/s_svva.c
     ../decomp/src/libspu/s_w.c
     ../decomp/src/libspu/s_wp.c
     ../decomp/src/libspu/spu.c

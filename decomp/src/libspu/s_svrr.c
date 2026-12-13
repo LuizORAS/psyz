@@ -1,4 +1,11 @@
-#include <common.h>
-#include <libspu.h>
+#include "libspu_private.h"
 
-INCLUDE_ASM("asm/nonmatchings/libspu/s_svrr", SpuSetVoiceRR);
+// The release turns linear: the mode bit is cleared with the rate.
+void SpuSetVoiceRR(int vNum, u_short RR) {
+    u16 x = SPUR_RAW(vNum * 8 + 5);
+
+    x &= 0xFFC0;
+    x |= RR;
+    SPUW_RAW(vNum * 8 + 5, x);
+    _spu_Fw1ts();
+}

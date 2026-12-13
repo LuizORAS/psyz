@@ -804,6 +804,16 @@ static int read_raw_sector(int sector, u_char* out) {
     return result;
 }
 
+// A raw sector of the disk: the one the read callback gives when one is set,
+// else the one of the track files of the cue sheet.
+static int read_disk_sector(int sector, u_char* out) {
+    if (disk_read_cb) {
+        struct PsyzCdRead read = {(unsigned int)sector, SECTOR_SIZE, out};
+        return disk_read_cb(&read) < 0 ? -1 : 0;
+    }
+    return read_raw_sector(sector, out);
+}
+
 static int need_cdda_rewind = 1;
 // play on CDDA mode only (not XA)
 static void psyz_play() {
@@ -975,12 +985,7 @@ int CD_ready(int mode, u_char* result) {
     if (!data_read_active)
         return CdlNoIntr;
     if (!data_sector_valid) {
-        if (disk_read_cb) {
-            struct PsyzCdRead read = {
-                (unsigned int)data_sector_number, SECTOR_SIZE, data_sector};
-            if (disk_read_cb(&read) < 0)
-                return CdlDiskError;
-        } else if (read_raw_sector(data_sector_number, data_sector) < 0) {
+        if (read_disk_sector(data_sector_number, data_sector) < 0) {
             return CdlDiskError;
         }
         data_sector_valid = 1;
@@ -1199,8 +1204,18 @@ static int CD_command(u_char com, u_char* param, u_char* result, s32 arg3) {
     return 0;
 }
 
+static CdlCB read_callback;
+
+// The routine called when a CdRead ends, with CdlComplete or CdlDiskError.
+CdlCB CdReadCallback(CdlCB func) {
+    CdlCB old = read_callback;
+    read_callback = func;
+    return old;
+}
+
 int CdInit(void) {
     CdReset(1);
+    read_callback = NULL;
     return CD_init() == 0 ? 1 : 0;
 }
 
@@ -1211,8 +1226,10 @@ int CdReading() {
 
 void ExecCd() { NOT_IMPLEMENTED; }
 
+// The sectors come through read_disk_sector, as CdReady's do, and the read
+// ends at once: the read callback runs before CdRead returns.
 int CdRead(int sectors, u_long* buf, int mode) {
-    if (sectors <= 0 || open_track_at_cd_pos() != 0) {
+    if (sectors <= 0) {
         return 0;
     }
 
@@ -1232,14 +1249,11 @@ int CdRead(int sectors, u_long* buf, int mode) {
         break;
     }
 
-    long sector = CdPosToInt(&CD_pos);
-    Psyz_AudioLock();
-    for (int i = 0; i < sectors; i++) {
-        if (fseek(track_file, (sector + i) * SECTOR_SIZE, SEEK_SET) != 0) {
-            break;
-        }
+    int sector = CdPosToInt(&CD_pos);
+    int done = 0;
+    for (; done < sectors; done++) {
         unsigned char sector_raw[SECTOR_SIZE];
-        if (fread(sector_raw, 1, SECTOR_SIZE, track_file) != SECTOR_SIZE) {
+        if (read_disk_sector(sector + done, sector_raw) < 0) {
             break;
         }
         int user_offset;
@@ -1257,11 +1271,13 @@ int CdRead(int sectors, u_long* buf, int mode) {
             user_offset = 24;
             break;
         }
-        memcpy((char*)buf + i * sector_size, sector_raw + user_offset,
+        memcpy((char*)buf + done * sector_size, sector_raw + user_offset,
                sector_size);
     }
-    Psyz_AudioUnlock();
-    return 1;
+    if (read_callback) {
+        read_callback(done == sectors ? CdlComplete : CdlDiskError, last_result);
+    }
+    return done > 0;
 }
 
 int CdReadSync(int mode, u_char* result) {
