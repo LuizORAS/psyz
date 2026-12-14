@@ -43,8 +43,6 @@
     R(short, sy1)                                                              \
     R(short, sx2)                                                              \
     R(short, sy2)                                                              \
-    R(short, sxp) /* cop1 15 */                                                \
-    R(short, syp)                                                              \
     R(unsigned short, sz0) /* cop1 16-19 screen Z FIFO */                      \
     R(unsigned short, sz1)                                                     \
     R(unsigned short, sz2)                                                     \
@@ -61,8 +59,8 @@
     R(MATRIX, m)          /* cop2 0-7, rotation 3x3 + translation */           \
     R(MATRIX, l1)         /* cop2 8-15 light source 3x3 + bg color */          \
     R(MATRIX, l2)         /* cop2 16-23 light source 3x3 + bg color */         \
-    R(int, ofx)           /* cop2 24 screen offset X */                        \
-    R(int, ofy)           /* cop2 25 screen offset Y */                        \
+    R(int, ofx)           /* cop2 24 screen offset X (16.16) */                \
+    R(int, ofy)           /* cop2 25 screen offset Y (16.16) */                \
     R(unsigned short, h)  /* cop2 26 projection plane distance */              \
     R(short, dqa)         /* cop2 27 depth queing parameter A (coeff) */       \
     R(int, dqb)           /* cop2 28 depth queing parameter B (s32) */         \
@@ -97,8 +95,6 @@ static struct {
 #define SY1 GTE(sy1)
 #define SX2 GTE(sx2)
 #define SY2 GTE(sy2)
-#define SXP GTE(sxp)
-#define SYP GTE(syp)
 #define SZ0 GTE(sz0)
 #define SZ1 GTE(sz1)
 #define SZ2 GTE(sz2)
@@ -132,6 +128,7 @@ static struct {
      (((unsigned int)(unsigned short)(sy)) << 16))
 
 static unsigned int pack_xy(short x, short y);
+static unsigned int flag_read(void);
 static void MVMVA(unsigned int cmd25);
 
 // FLAG register bits
@@ -1202,8 +1199,8 @@ void InitGeom() {
 }
 
 void SetGeomOffset(long ofx, long ofy) {
-    OFX = (short)(ofx & 0xFFFF);
-    OFY = (short)(ofy & 0xFFFF);
+    OFX = (int)((unsigned int)ofx << 16);
+    OFY = (int)((unsigned int)ofy << 16);
 }
 
 void SetGeomScreen(long h) { H = h; }
@@ -1248,8 +1245,8 @@ MATRIX* ReadColorMatrix(MATRIX* m) {
 }
 
 void ReadGeomOffset(int* x, int* y) {
-    *x = OFX;
-    *y = OFY;
+    *x = OFX >> 16;
+    *y = OFY >> 16;
 }
 
 long ReadGeomScreen(void) { return (short)H; }
@@ -1766,18 +1763,39 @@ static unsigned clz16(unsigned x) {
             (f) |= (hi) < 0 ? FLAG_MAC0_OVF_NEG : FLAG_MAC0_OVF_POS;           \
     } while (0)
 
-#ifdef GTE_64BIT
-#define MAC_MUL(a, b) ((long long)(a) * (b))
+// MAC0 overflow of a 64-bit value v past 32 bits and sign
+#define MAC0_OVF64(v, f)                                                       \
+    do {                                                                       \
+        if ((v) > 0x7FFFFFFFLL || (v) < -0x80000000LL)                         \
+            (f) |= (v) < 0 ? FLAG_MAC0_OVF_NEG : FLAG_MAC0_OVF_POS;            \
+    } while (0)
+
+// MAC1..3 = t * 1000h + a + b + c, summed as the GTE sums them: each partial
+// sum raises its MAC's overflow flag past 43 bits and sign, and the next one
+// goes on from its low 44 bits (bits 44 and up change neither low nor hi).
+// hi is the sum shifted right 12 (sf=1), low the sum (sf=0). The hardware
+// tests each step, not the total alone (ps1-tests' GTE cases).
+#define MAC44_STEP(v, term, idx, f)                                            \
+    do {                                                                       \
+        (v) += (term);                                                         \
+        if ((v) >= (1LL << 43))                                                \
+            (f) |= FLAG_MAC1_OVF_POS >> (idx);                                 \
+        else if ((v) < -(1LL << 43))                                           \
+            (f) |= FLAG_MAC1_OVF_NEG >> (idx);                                 \
+        (v) = (long long)((unsigned long long)(v) << 20) >> 20;                \
+    } while (0)
 #define MAC44(hi, low, t, a, b, c, idx, f)                                     \
     do {                                                                       \
-        long long mac_v = (long long)(t) * 4096 + (a) + (b) + (c);             \
-        if ((unsigned long long)(mac_v + (1LL << 43)) >> 44)                   \
-            (f) |=                                                             \
-                (mac_v < 0 ? FLAG_MAC1_OVF_NEG : FLAG_MAC1_OVF_POS) >> (idx);  \
+        long long mac_v = (long long)(t) * 4096;                               \
+        MAC44_STEP(mac_v, (long long)(a), idx, f);                             \
+        MAC44_STEP(mac_v, (long long)(b), idx, f);                             \
+        MAC44_STEP(mac_v, (long long)(c), idx, f);                             \
         (low) = (int)mac_v;                                                    \
         (hi) = (int)(mac_v >> 12);                                             \
     } while (0)
-#define MUL_DIV_HI(d, x) ((int)(((long long)(d) * (x)) >> 16))
+
+#ifdef GTE_64BIT
+#define MAC_MUL(a, b) ((long long)(a) * (b))
 #define RTP_DEPTH(div, f)                                                      \
     do {                                                                       \
         long long dq_m = (long long)(div) * DQA + DQB;                         \
@@ -1806,21 +1824,6 @@ static unsigned clz16(unsigned x) {
 
 #else
 #define MAC_MUL(a, b) ((a) * (b))
-#define MAC44(hi, low, t, a, b, c, idx, f)                                     \
-    do {                                                                       \
-        int mac_t = (t), mac_a = (a), mac_b = (b), mac_c = (c);                \
-        unsigned mac_w = (unsigned)mac_a + (unsigned)mac_b + (unsigned)mac_c;  \
-        int mac_q = (mac_a >> 12) + (mac_b >> 12) + (mac_c >> 12);             \
-        int mac_h = mac_q + (int)((mac_w - ((unsigned)mac_q << 12)) >> 12);    \
-        int mac_v = (int)((unsigned)mac_t + (unsigned)mac_h);                  \
-        if (((mac_t ^ mac_v) & (mac_h ^ mac_v)) < 0)                           \
-            (f) |=                                                             \
-                (mac_h < 0 ? FLAG_MAC1_OVF_NEG : FLAG_MAC1_OVF_POS) >> (idx);  \
-        (low) = (int)(((unsigned)mac_t << 12) + mac_w);                        \
-        (hi) = mac_v;                                                          \
-    } while (0)
-#define MUL_DIV_HI(d, x)                                                       \
-    ((int)((unsigned)(d) >> 16) * (x) + (((int)((d) & 0xFFFF) * (x)) >> 16))
 #define RTP_DEPTH(div, f)                                                      \
     do {                                                                       \
         int dq_p = (int)((div) & 0xFFFF) * DQA;                                \
@@ -1864,6 +1867,7 @@ static unsigned clz16(unsigned x) {
     do {                                                                       \
         int rv_x = (x), rv_y = (y), rv_z = (z);                                \
         int rv_h1, rv_h2, rv_h3, rv_l1, rv_l2, rv_l3;                          \
+        long long rv_s;                                                        \
         MAC44(rv_h1, rv_l1, M.t[0], MAC_MUL(M.m[0][0], rv_x),                  \
               MAC_MUL(M.m[0][1], rv_y), MAC_MUL(M.m[0][2], rv_z), 0, f);       \
         MAC44(rv_h2, rv_l2, M.t[1], MAC_MUL(M.m[1][0], rv_x),                  \
@@ -1885,12 +1889,12 @@ static unsigned clz16(unsigned x) {
         } else {                                                               \
             GTE_DIVIDE(div, H, sz);                                            \
         }                                                                      \
-        (sx) = OFX + MUL_DIV_HI(div, ir1);                                     \
-        MAC0_OVF(sx, f);                                                       \
-        SAT_FLAG(sx, sx, -0x400, 0x3FF, FLAG_SX2_SAT, f);                      \
-        (sy) = OFY + MUL_DIV_HI(div, ir2);                                     \
-        MAC0_OVF(sy, f);                                                       \
-        SAT_FLAG(sy, sy, -0x400, 0x3FF, FLAG_SY2_SAT, f);                      \
+        rv_s = (long long)(div) * (ir1) + OFX;                                 \
+        MAC0_OVF64(rv_s, f);                                                   \
+        SAT_FLAG(sx, (int)(rv_s >> 16), -0x400, 0x3FF, FLAG_SX2_SAT, f);       \
+        rv_s = (long long)(div) * (ir2) + OFY;                                 \
+        MAC0_OVF64(rv_s, f);                                                   \
+        SAT_FLAG(sy, (int)(rv_s >> 16), -0x400, 0x3FF, FLAG_SY2_SAT, f);       \
     } while (0)
 
 #define RTP_STORE_MAC_IR()                                                     \
@@ -1922,8 +1926,6 @@ static unsigned clz16(unsigned x) {
         SY1 = SY2;                                                             \
         SX2 = (short)rt_sx;                                                    \
         SY2 = (short)rt_sy;                                                    \
-        SXP = (short)rt_sx;                                                    \
-        SYP = (short)rt_sy;                                                    \
         RTP_STORE_MAC_IR();                                                    \
         RTP_DEPTH(rt_div, FLAG);                                               \
         FLAG_UPDATE_ERROR();                                                   \
@@ -1957,8 +1959,6 @@ static unsigned clz16(unsigned x) {
         SZ3 = (unsigned short)rt_sz;                                           \
         SX2 = (short)rt_sx;                                                    \
         SY2 = (short)rt_sy;                                                    \
-        SXP = (short)rt_sx;                                                    \
-        SYP = (short)rt_sy;                                                    \
         (sxy2) = SXY(rt_sx, rt_sy);                                            \
         RTP_STORE_MAC_IR();                                                    \
         RTP_DEPTH(rt_div, FLAG);                                               \
@@ -2072,12 +2072,15 @@ static inline void matrix_vec_mul(int sf, int lm, int mx, int vx, int cv) {
     }
     t = cv == 0 ? M.t : cv == 1 ? L1.t : cv == 2 ? L2.t : no_t;
     if (cv == 2) {
-        // FC bug: FC<<12 + M[i][0]*V_x only raises flags, then is discarded
-        int hi, low;
-        MAC44(hi, low, t[0], MAC_MUL(m[0][0], x), 0, 0, 0, FLAG);
-        MAC44(hi, low, t[1], MAC_MUL(m[1][0], x), 0, 0, 1, FLAG);
-        MAC44(hi, low, t[2], MAC_MUL(m[2][0], x), 0, 0, 2, FLAG);
-        (void)hi, (void)low;
+        // FC bug: FC<<12 + M[i][0]*V_x only raises flags, its MAC's and its
+        // IR's (saturated as with lm=0), then is discarded
+        int hi, low, i, ir;
+        for (i = 0; i < 3; i++) {
+            MAC44(hi, low, t[i], MAC_MUL(m[i][0], x), 0, 0, i, FLAG);
+            ir = sf ? hi : low;
+            if (ir < -0x8000 || ir > 0x7FFF)
+                FLAG |= FLAG_IR1_SAT >> i;
+        }
         x = 0;
         t = no_t;
     }
@@ -2405,11 +2408,14 @@ static void GPL(unsigned int cmd25) {
         FLAG_UPDATE_ERROR();                                                   \
     } while (0)
 
-// Average of three Z values
+// Average of three Z values. MAC0 can pass 32 bits: OTZ saturates from the
+// whole sum, as the hardware's does.
 static void AVSZ3() {
+    long long avsz_m = (long long)ZSF3 * (SZ1 + SZ2 + SZ3);
+    long long otz = avsz_m >> 12;
     FLAG = 0;
-    MAC0 = ZSF3 * (SZ1 + SZ2 + SZ3);
-    int otz = MAC0 >> 12;
+    MAC0_OVF64(avsz_m, FLAG);
+    MAC0 = (int)avsz_m;
     if (otz < 0 || otz > 0xFFFF) {
         FLAG |= FLAG_SZ3_OTZ_SAT;
     }
@@ -2419,9 +2425,11 @@ static void AVSZ3() {
 
 // Average of four Z values
 static void AVSZ4() {
+    long long avsz_m = (long long)ZSF4 * (SZ0 + SZ1 + SZ2 + SZ3);
+    long long otz = avsz_m >> 12;
     FLAG = 0;
-    MAC0 = ZSF4 * (SZ0 + SZ1 + SZ2 + SZ3);
-    int otz = MAC0 >> 12;
+    MAC0_OVF64(avsz_m, FLAG);
+    MAC0 = (int)avsz_m;
     if (otz < 0 || otz > 0xFFFF) {
         FLAG |= FLAG_SZ3_OTZ_SAT;
     }
@@ -2468,7 +2476,7 @@ VECTOR* OuterProduct12(VECTOR* v0, VECTOR* v1, VECTOR* v2) {
     return v2;
 }
 
-void Psyz_GteStsxy(unsigned int* out) { *out = pack_xy(SXP, SYP); }
+void Psyz_GteStsxy(unsigned int* out) { *out = pack_xy(SX2, SY2); }
 
 void Psyz_GteStsxy3(
     unsigned int* out0, unsigned int* out1, unsigned int* out2) {
@@ -2569,7 +2577,7 @@ void Psyz_GteLdopv2(VECTOR* v) {
 
 void Psyz_GteOp12(void) { OP(0x178000C); }
 
-int Psyz_GteReadflg(void) { return (int)FLAG; }
+int Psyz_GteReadflg(void) { return (int)flag_read(); }
 
 void Psyz_GteLdv0(SVECTOR* v) {
     V0.vx = v->vx;
@@ -2676,8 +2684,8 @@ void Psyz_GteLdsxy1(unsigned int sxy) {
 
 // SXYP reads mirror SXY2
 void Psyz_GteLdsxy2(unsigned int sxy) {
-    SX2 = SXP = (short)sxy;
-    SY2 = SYP = (short)(sxy >> 16);
+    SX2 = (short)sxy;
+    SY2 = (short)(sxy >> 16);
 }
 
 void Psyz_GteLdsxy3(unsigned int sxy0, unsigned int sxy1, unsigned int sxy2) {
@@ -3325,6 +3333,11 @@ static unsigned int lzcr(unsigned int v) {
     return count;
 }
 
+// FLAG as it reads: bit 31 is set when an error bit is (FLAG_ERROR_MASK)
+static unsigned int flag_read(void) {
+    return (FLAG & 0x7FFFF000u) | (FLAG & FLAG_ERROR_MASK ? FLAG_ERROR : 0);
+}
+
 unsigned int Psyz_GteDataRead(unsigned idx) {
     switch (idx) {
     case 0:
@@ -3357,8 +3370,8 @@ unsigned int Psyz_GteDataRead(unsigned idx) {
         return pack_xy(SX1, SY1);
     case 14:
         return pack_xy(SX2, SY2);
-    case 15:
-        return pack_xy(SXP, SYP);
+    case 15: // SXYP reads as SXY2
+        return pack_xy(SX2, SY2);
     case 16:
         return (unsigned int)SZ0;
     case 17:
@@ -3445,8 +3458,12 @@ void Psyz_GteDataWrite(unsigned idx, unsigned int v) {
     case 14:
         unpack_xy(v, &SX2, &SY2);
         break;
-    case 15:
-        unpack_xy(v, &SXP, &SYP);
+    case 15: // SXYP pushes the screen FIFO: SXY0 <- SXY1 <- SXY2 <- v
+        SX0 = SX1;
+        SY0 = SY1;
+        SX1 = SX2;
+        SY1 = SY2;
+        unpack_xy(v, &SX2, &SY2);
         break;
     case 16:
         SZ0 = (u16)(v & 0xFFFF);
@@ -3560,11 +3577,11 @@ unsigned int Psyz_GteCtrlRead(unsigned idx) {
     case 23:
         return (unsigned int)L2.t[2];
     case 24:
-        return (unsigned int)OFX << 16;
+        return (unsigned int)OFX;
     case 25:
-        return (unsigned int)OFY << 16;
-    case 26:
-        return (unsigned int)H;
+        return (unsigned int)OFY;
+    case 26: // H reads sign-extended, though the GTE divides by it unsigned
+        return (unsigned int)(int)(short)H;
     case 27:
         return (unsigned int)(int)DQA;
     case 28:
@@ -3574,7 +3591,7 @@ unsigned int Psyz_GteCtrlRead(unsigned idx) {
     case 30:
         return (unsigned int)(int)ZSF4;
     case 31:
-        return FLAG;
+        return flag_read();
     default:
         return 0;
     }
@@ -3666,15 +3683,13 @@ void Psyz_GteCtrlWrite(unsigned idx, unsigned int v) {
     case 23:
         L2.t[2] = (int)v;
         break;
-    // OFX/OFY are 20.12 fixed-point on the real GTE (PSY-Q's SetGeomOffset
-    // writes `pixels << 16` into the ctrl reg). Psy-Z's RTPS math stores
-    // them as integer pixels (it later does `OFX << 16` to align to 16.16),
-    // so convert on the way in. Use arithmetic shift to keep sign.
+    // OFX/OFY are 16.16 on the GTE: SetGeomOffset writes `pixels << 16`,
+    // and a fraction moves the screen position RTPS and RTPT round to.
     case 24:
-        OFX = (int)v >> 16;
+        OFX = (int)v;
         break;
     case 25:
-        OFY = (int)v >> 16;
+        OFY = (int)v;
         break;
     case 26:
         H = (u16)(v & 0xFFFF);
@@ -3691,8 +3706,8 @@ void Psyz_GteCtrlWrite(unsigned idx, unsigned int v) {
     case 30:
         ZSF4 = (short)(v & 0xFFFF);
         break;
-    case 31:
-        FLAG = v;
+    case 31: // bits 0-11 read as 0, and bit 31 sums the error bits
+        FLAG = v & 0x7FFFF000u;
         break;
     default:
         break;

@@ -10,6 +10,7 @@ set(PSYZ_TEST_SOURCES
     test_events.c
     test_dma.c
     test_libgte.c
+    test_gte_hardware.c
     test_libgpu.c
     test_libgs.c
     test_rgb24.c
