@@ -40,6 +40,7 @@
 #include <psyz/log.h>
 
 #include <psyz/audio.h>
+#include <psyz/card.h>
 #include <psyz/cd.h>
 #include <psyz/clock.h>
 #include <psyz/dbgserver.h>

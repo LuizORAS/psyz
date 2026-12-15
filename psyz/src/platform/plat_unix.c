@@ -185,6 +185,10 @@ long my_erase(char* path) {
 #include <sys/ioctl.h>
 int psyz_open(const char* devname, int flag) {
     int oflag = O_RDONLY;
+    int image_fd;
+    if (card_image_open(devname, flag, &image_fd)) {
+        return open_card_fd(image_fd, devname, flag);
+    }
     if (flag & FCREAT) {
         // as on Windows: creating implies writing
         flag |= FWRITE;
@@ -251,19 +255,36 @@ int psyz_open(const char* devname, int flag) {
         return open_card_fd(open(path, oflag), devname, flag);
     }
 }
+// The BIOS's close returns the descriptor it closes, which callers test.
 int psyz_close(int fd) {
+    int result;
     close_card_fd(fd);
-    return (int)close((int)fd);
+    if (card_image_close(fd, &result)) {
+        return result;
+    }
+    return close((int)fd) == 0 ? fd : -1;
 }
 unsigned long psyz_lseek(int fd, unsigned int offset, int flag) {
+    long result;
+    if (card_image_lseek(fd, offset, flag, &result)) {
+        return (unsigned long)result;
+    }
     return lseek(fd, (off_t)offset, flag);
 }
 long psyz_read(long fd, void* buf, long n) {
-    long ret = (long)read((int)fd, buf, (size_t)n);
+    long ret;
+    if (card_image_read((int)fd, buf, n, &ret)) {
+        return ret;
+    }
+    ret = (long)read((int)fd, buf, (size_t)n);
     raise_card_io_end((int)fd);
     return ret;
 }
 int psyz_write(int fd, char* buf, int n) {
+    long image_ret;
+    if (card_image_write(fd, buf, n, &image_ret)) {
+        return (int)image_ret;
+    }
     int ret = (int)write(fd, buf, (size_t)n);
     raise_card_io_end(fd);
     return ret;

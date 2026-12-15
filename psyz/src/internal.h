@@ -64,4 +64,19 @@ int open_card_fd(int fd, const char* devname, int flag);
 void close_card_fd(int fd);
 void raise_card_io_end(int fd);
 
+// The card images of Psyz_CardSetImage. Each call returns 1 when it is the
+// image's, with its result in *result, and 0 when the host's file calls
+// answer it.
+struct DIRENTRY;
+int card_image_open(const char* devname, int flag, int* result);
+int card_image_close(int fd, int* result);
+int card_image_lseek(int fd, unsigned int offset, int flag, long* result);
+int card_image_read(int fd, void* buf, long n, long* result);
+int card_image_write(int fd, const void* buf, long n, long* result);
+int card_image_firstfile(
+    const char* path, struct DIRENTRY* entry, struct DIRENTRY** result);
+int card_image_nextfile(struct DIRENTRY* entry, struct DIRENTRY** result);
+int card_image_erase(const char* path, long* result);
+int card_image_format(const char* path, long* result);
+
 #endif

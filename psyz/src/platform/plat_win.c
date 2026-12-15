@@ -185,6 +185,10 @@ long my_format(char* fs) {
 
 int psyz_open(const char* devname, int flag, ...) {
     int oflag = _O_RDONLY;
+    int image_fd;
+    if (card_image_open(devname, flag, &image_fd)) {
+        return open_card_fd(image_fd, devname, flag);
+    }
     if (flag & FCREAT) {
         // fix: implies FWRITE, avoid creating 0kb unwritable files
         flag |= FWRITE;
@@ -260,22 +264,39 @@ int psyz_open(const char* devname, int flag, ...) {
     }
 }
 
+// The BIOS's close returns the descriptor it closes, which callers test.
 int psyz_close(int fd) {
+    int result;
     close_card_fd(fd);
-    return _close(fd);
+    if (card_image_close(fd, &result)) {
+        return result;
+    }
+    return _close(fd) == 0 ? fd : -1;
 }
 
 unsigned long psyz_lseek(int fd, unsigned int offset, int flag) {
+    long result;
+    if (card_image_lseek(fd, offset, flag, &result)) {
+        return (unsigned long)result;
+    }
     return _lseek(fd, offset, flag);
 }
 
 int psyz_read(int fd, void* buf, unsigned int n) {
+    long image_ret;
+    if (card_image_read(fd, buf, (long)n, &image_ret)) {
+        return (int)image_ret;
+    }
     int ret = _read(fd, buf, n);
     raise_card_io_end(fd);
     return ret;
 }
 
 int psyz_write(int fd, const void* buf, unsigned int n) {
+    long image_ret;
+    if (card_image_write(fd, buf, (long)n, &image_ret)) {
+        return (int)image_ret;
+    }
     int ret = _write(fd, buf, n);
     raise_card_io_end(fd);
     return ret;

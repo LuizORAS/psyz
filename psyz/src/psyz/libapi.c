@@ -173,16 +173,30 @@ void SystemError(char c, long n) {
 
 struct DIRENTRY* my_firstfile(char* dirPath, struct DIRENTRY* firstEntry);
 struct DIRENTRY* firstfile(char* dirPath, struct DIRENTRY* firstEntry) {
+    struct DIRENTRY* found;
+    if (card_image_firstfile(dirPath, firstEntry, &found)) {
+        return found;
+    }
     return my_firstfile(dirPath, firstEntry);
 }
 
 struct DIRENTRY* my_nextfile(struct DIRENTRY* outEntry);
 struct DIRENTRY* nextfile(struct DIRENTRY* outEntry) {
+    struct DIRENTRY* found;
+    if (card_image_nextfile(outEntry, &found)) {
+        return found;
+    }
     return my_nextfile(outEntry);
 }
 
 long my_erase(char* path);
-long erase(char* path) { return my_erase(path); }
+long erase(char* path) {
+    long result;
+    if (card_image_erase(path, &result)) {
+        return result;
+    }
+    return my_erase(path);
+}
 
 long psyz_undelete(char* name) {
     NOT_IMPLEMENTED;
@@ -190,7 +204,13 @@ long psyz_undelete(char* name) {
 }
 
 long my_format(char* fs);
-long format(char* fs) { return my_format(fs); }
+long format(char* fs) {
+    long result;
+    if (card_image_format(fs, &result)) {
+        return result;
+    }
+    return my_format(fs);
+}
 
 static const struct {
     unsigned short first, last;

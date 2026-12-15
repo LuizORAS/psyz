@@ -103,7 +103,8 @@ ZTEST(bu, for_end_of_file_list) {
 ZTEST(bu, open_existing_file) {
     int fd = open("bu00:BASLUS-00000PSYZ00", FREAD);
     zexpect_s32_ne(-1, fd);
-    close(fd);
+    // as the BIOS's, close returns the descriptor
+    zexpect_s32_eq(fd, close(fd));
 }
 
 ZTEST(bu, create_and_write_file) {
@@ -134,6 +135,131 @@ ZTEST(bu, write_to_existing_file) {
     fclose(f);
     zexpect_s32_eq(sizeof(unsigned short), read);
     zexpect_u16_eq(expected, actual);
+}
+
+// A memory card image (Psyz_CardSetImage) in the second port.
+#define CARD_IMAGE "card_image.mcd"
+#define CARD_SAVE "bu10:BASLUS-00000PSYZ00"
+
+static long card_image_file(unsigned char* data) {
+    FILE* f = fopen(CARD_IMAGE, "rb");
+    long size;
+    if (!f) {
+        return -1;
+    }
+    size = (long)fread(data, 1, 0x20000, f);
+    if (fgetc(f) != EOF) {
+        size++;
+    }
+    fclose(f);
+    return size;
+}
+
+static unsigned char card_image_xor(const unsigned char* frame) {
+    unsigned char x = 0;
+    for (int i = 0; i < 127; i++) {
+        x ^= frame[i];
+    }
+    return x;
+}
+
+ZTEST_SETUP(card_image) {
+    zskip_targets("ps1");
+    remove(CARD_IMAGE);
+}
+
+ZTEST_TEARDOWN(card_image) {
+    zskip_targets("ps1");
+    Psyz_CardSetImage(1, NULL);
+    remove(CARD_IMAGE);
+}
+
+// A card that does not exist yet is created formatted: the "MC" header, 15
+// free blocks, each frame with its XOR checksum.
+ZTEST(card_image, created_formatted) {
+    static unsigned char data[0x20000];
+    zexpect_s32_eq(0, Psyz_CardSetImage(1, CARD_IMAGE));
+    zexpect_s32_eq(0x20000, card_image_file(data));
+    zexpect_u8_eq('M', data[0]);
+    zexpect_u8_eq('C', data[1]);
+    zexpect_u8_eq(card_image_xor(data), data[127]);
+    for (int block = 1; block < 16; block++) {
+        zexpect_u8_eq(0xA0, data[block * 128]);
+        zexpect_u8_eq(
+            card_image_xor(data + block * 128), data[block * 128 + 127]);
+    }
+    struct DIRENTRY d;
+    zexpect_ptr_eq(NULL, firstfile((char*)"bu10:*", &d));
+}
+
+// A save as games write it: created with its blocks in the flag, closed,
+// opened again to be written, then read back after the card is put in again.
+ZTEST(card_image, save_and_load) {
+    static unsigned char data[0x20000];
+    unsigned char written[256], read_back[256];
+    struct DIRENTRY d;
+    int fd;
+    for (int i = 0; i < 256; i++) {
+        written[i] = (unsigned char)(i * 3);
+    }
+    zexpect_s32_eq(0, Psyz_CardSetImage(1, CARD_IMAGE));
+    fd = open(CARD_SAVE, (1 << 16) | FCREAT);
+    zexpect_s32_ne(-1, fd);
+    zexpect_s32_eq(fd, close(fd));
+    // a second file of one name is refused
+    zexpect_s32_eq(-1, open(CARD_SAVE, (1 << 16) | FCREAT));
+    fd = open(CARD_SAVE, FWRITE);
+    zexpect_s32_ne(-1, fd);
+    zexpect_s32_eq(128, write(fd, (char*)written, 128));
+    zexpect_s32_eq(128, lseek(fd, 0, SEEK_CUR));
+    zexpect_s32_eq(128, write(fd, (char*)written + 128, 128));
+    zexpect_s32_eq(fd, close(fd));
+
+    zexpect_s32_eq(0, Psyz_CardSetImage(1, NULL));
+    zexpect_s32_eq(0, Psyz_CardSetImage(1, CARD_IMAGE));
+    fd = open(CARD_SAVE, FREAD);
+    zexpect_s32_ne(-1, fd);
+    zexpect_s32_eq(128, lseek(fd, 128, SEEK_SET));
+    zexpect_s32_eq(128, read(fd, read_back + 128, 128));
+    zexpect_s32_eq(0, lseek(fd, 0, SEEK_SET));
+    zexpect_s32_eq(128, read(fd, read_back, 128));
+    zexpect_s32_eq(fd, close(fd));
+    zexpect_s32_eq(0, memcmp(written, read_back, sizeof(written)));
+
+    zexpect_ptr_eq(&d, firstfile((char*)"bu10:BASLUS-00000PSYZ*", &d));
+    zexpect_str_eq("BASLUS-00000PSYZ00", d.name);
+    zexpect_s32_eq(0x2000, d.size);
+    zexpect_ptr_eq(NULL, nextfile(&d));
+    zexpect_s32_eq(0x20000, card_image_file(data));
+    zexpect_u8_eq(0x51, data[128]);
+    zexpect_u8_eq(card_image_xor(data + 128), data[255]);
+    zexpect_s32_eq(0, memcmp(written, data + 0x2000, sizeof(written)));
+
+    zexpect_s32_eq(1, erase((char*)CARD_SAVE));
+    zexpect_ptr_eq(NULL, firstfile((char*)"bu10:*", &d));
+    zexpect_s32_eq(-1, open(CARD_SAVE, FREAD));
+}
+
+// A card without the header opens no file until it is formatted.
+ZTEST(card_image, unformatted) {
+    static unsigned char zeros[0x20000];
+    FILE* f = fopen(CARD_IMAGE, "wb");
+    zexpect_s32_eq(0x20000, (int)fwrite(zeros, 1, sizeof(zeros), f));
+    fclose(f);
+    zexpect_s32_eq(0, Psyz_CardSetImage(1, CARD_IMAGE));
+    zexpect_s32_eq(-1, open(CARD_SAVE, (1 << 16) | FCREAT));
+    zexpect_s32_eq(1, format((char*)"bu10:"));
+    int fd = open(CARD_SAVE, (1 << 16) | FCREAT);
+    zexpect_s32_ne(-1, fd);
+    zexpect_s32_eq(fd, close(fd));
+}
+
+// A file that is not a whole card is refused.
+ZTEST(card_image, wrong_size) {
+    FILE* f = fopen(CARD_IMAGE, "wb");
+    fputs("not a card", f);
+    fclose(f);
+    zexpect_s32_eq(-1, Psyz_CardSetImage(1, CARD_IMAGE));
 }
 
 ZTEST(path_adjustment, basic_memory_card_path) {
