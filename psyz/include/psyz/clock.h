@@ -90,6 +90,20 @@ int Psyz_ClockFireMdecOut(void);
 int Psyz_ClockShowMdecOutBusy(int busy);
 
 /**
+ * @brief The console's time while the program spins until an interrupt comes
+ *
+ * A console's time runs while its code spins on a state an interrupt
+ * changes; the counted clock's runs only in VSync. On the counted clock this
+ * runs it to the next interrupt: a root counter's or a device's (a sector of
+ * the drive's read) when it comes due before the next vertical blank, else
+ * that blank, as VSync(0) gives it (the callback of Psyz_SetVSyncCb, the
+ * pads, the frame's time and SPU samples, then its interrupt). On the replay
+ * clock nothing comes due by itself, and on the host's clock the timers that
+ * came due run.
+ */
+void Psyz_ClockSpin(void);
+
+/**
  * @brief Whether the console's time is counted in vertical blanks
  *
  * @return Non-zero once Psyz_ClockSetCounted was called

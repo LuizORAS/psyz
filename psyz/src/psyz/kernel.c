@@ -112,11 +112,14 @@ static RootCounter counters[3];
 static AtomicWord poll_deadline_us;
 
 // The counted clock (Psyz_ClockSetCounted): the console's time in
-// microseconds, the thirds of a microsecond an NTSC frame (1001/60 ms) leaves
-// over, the vertical blanks, and the SPU samples owed, in 60000ths of one.
+// microseconds, that of the last vertical blank (Psyz_ClockSpin runs the
+// time past it), the thirds of a microsecond an NTSC frame (1001/60 ms)
+// leaves over, the vertical blanks, and the SPU samples owed, in 60000ths of
+// one.
 static int clock_counted;
 static int clock_replay; // Psyz_ClockSetReplay: no timer comes due
 static uint32_t counted_us;
+static uint32_t counted_blank_us;
 static unsigned counted_us_thirds;
 static unsigned counted_frames;
 static unsigned counted_samples_owed;
@@ -360,19 +363,24 @@ void Psyz_KernelPost(void (*fn)(void)) {
     Psyz_OsBellRing(bell_irq);
 }
 
+// The counted clock's next frame, in microseconds.
+static uint32_t CountedFrameUs(void) {
+    if (GetVideoMode() == MODE_PAL) {
+        return 20000;
+    }
+    return counted_us_thirds == 2 ? 16684 : 16683;
+}
+
 // One frame of the counted clock: its time, then the SPU's samples.
 static void CountedFrame(void) {
     short samples[2 * 900];
     unsigned count;
+    counted_blank_us += CountedFrameUs();
+    counted_us = counted_blank_us;
     if (GetVideoMode() == MODE_PAL) {
-        counted_us += 20000;
         counted_samples_owed += PSYZ_SPU_SAMPLE_RATE * 1200;
     } else {
-        counted_us += 16683;
-        if (++counted_us_thirds == 3) {
-            counted_us_thirds = 0;
-            counted_us++;
-        }
+        counted_us_thirds = (counted_us_thirds + 1) % 3;
         counted_samples_owed += PSYZ_SPU_SAMPLE_RATE * 1001;
     }
     counted_frames++;
@@ -720,6 +728,26 @@ void Psyz_KernelPoll(void) {
         return;
     }
     ServiceTimers(&deadline);
+}
+
+int Psyz_KernelSpin(void) {
+    uint32_t deadline, blank;
+    if (!clock_counted || clock_replay) {
+        return 0;
+    }
+    KernelLock();
+    deadline = (uint32_t)AtomicLoad(&poll_deadline_us);
+    blank = counted_blank_us + CountedFrameUs();
+    if (IsDue(blank, deadline)) {
+        KernelUnlock();
+        return 0; // the blank comes first, or with the timer
+    }
+    if (!IsDue(deadline, counted_us)) {
+        counted_us = deadline;
+    }
+    KernelUnlock();
+    Psyz_KernelPoll();
+    return 1;
 }
 
 long SetRCnt(long spec, unsigned short target, long mode) {

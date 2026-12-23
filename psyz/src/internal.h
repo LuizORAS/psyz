@@ -44,6 +44,11 @@ void Psyz_KernelVBlank(void);
 // Services due timers when the host has no thread to run them.
 void Psyz_KernelPoll(void);
 
+// The counted clock's time runs to the next timer's deadline when it comes
+// before the next vertical blank, and the timers due then run: returns 0,
+// running nothing, when the blank comes first or no time is counted.
+int Psyz_KernelSpin(void);
+
 // Latch completion of a native DMA transfer through the kernel IRQ dispatcher.
 void Psyz_KernelDmaComplete(int channel);
 

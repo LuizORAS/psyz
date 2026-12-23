@@ -50,10 +50,21 @@ PsyzVSyncCb Psyz_SetVSyncCb(PsyzVSyncCb cb) {
     return prev;
 }
 
+// What a vertical blank VSync waits for begins with: the program's callback,
+// then the pads the BIOS reads.
+static void VSyncBegin(void) {
+    pads_sampled = 0;
+    if (g_PsyzVsyncCb) {
+        g_PsyzVsyncCb();
+    }
+    ReadPadsOnVsync(); // this is done on vsync by the BIOS
+}
+
 // VSync(n) with n > 1 presents once and waits n vertical blanks since the
 // previous VSync, as the SDK does for games that run at 30 or 20 fps. With
 // the counted clock nothing is presented or waited for: the vertical blanks
-// are counted, and no time passes between two of them.
+// are counted, and no time passes between two of them, save what
+// Psyz_ClockSpin runs.
 int VSync(int mode) {
     int elapsed, n;
     int counted = Psyz_ClockIsCounted();
@@ -65,15 +76,20 @@ int VSync(int mode) {
     }
     n = mode > 0 ? mode : 1;
     elapsed = counted ? 0 : Psyz_VideoVSync(mode);
-    pads_sampled = 0;
-    if (g_PsyzVsyncCb) {
-        g_PsyzVsyncCb();
-    }
-    ReadPadsOnVsync(); // this is done on vsync by the BIOS
+    VSyncBegin();
     for (; n > 0; n--) {
         Psyz_KernelVBlank();
     }
     return elapsed;
+}
+
+void Psyz_ClockSpin(void) {
+    if (!Psyz_ClockIsCounted() || Psyz_ClockIsReplay()) {
+        Psyz_KernelPoll();
+    } else if (!Psyz_KernelSpin()) {
+        VSyncBegin();
+        Psyz_KernelVBlank();
+    }
 }
 
 PsyzControllerKind Psyz_PadsSetKind(
