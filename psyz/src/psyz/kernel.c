@@ -115,6 +115,7 @@ static AtomicWord poll_deadline_us;
 // microseconds, the thirds of a microsecond an NTSC frame (1001/60 ms) leaves
 // over, the vertical blanks, and the SPU samples owed, in 60000ths of one.
 static int clock_counted;
+static int clock_replay; // Psyz_ClockSetReplay: no timer comes due
 static uint32_t counted_us;
 static unsigned counted_us_thirds;
 static unsigned counted_frames;
@@ -399,6 +400,58 @@ void Psyz_ClockSetCounted(void) {
 
 int Psyz_ClockIsCounted(void) { return clock_counted; }
 
+void Psyz_ClockSetReplay(void) {
+    Psyz_ClockSetCounted();
+    KernelLock();
+    clock_replay = 1;
+    KernelUnlock();
+}
+
+int Psyz_ClockIsReplay(void) { return clock_replay; }
+
+void Psyz_ClockFireVBlank(void) { Psyz_KernelVBlank(); }
+
+// As ServiceTimers fires a counter that came due.
+int Psyz_ClockFireCounter(int counter) {
+    int fired;
+    if (counter < 0 || counter >= LEN(counters)) {
+        return 0;
+    }
+    KernelLock();
+    RootCounter* c = &counters[counter];
+    unsigned bit = 1u << (IRQ_RCNT0 + counter);
+    fired = c->period_us && c->irq;
+    if (fired) {
+        c->last_us = NowUs();
+        in_interrupt = 1;
+        if (irq_mask & bit) {
+            ServiceLine(IRQ_RCNT0 + counter);
+        } else {
+            irq_latched |= bit;
+        }
+        in_interrupt = 0;
+        ServicePending();
+    }
+    KernelUnlock();
+    return fired;
+}
+
+// As ServiceTimers runs a device's tick that came due.
+int Psyz_ClockFireDrive(void) {
+    DeviceTimer* d = &devices[PSYZ_DEVICE_CDROM];
+    void (*tick)(void);
+    KernelLock();
+    tick = d->period_us ? d->tick : NULL;
+    if (tick) {
+        in_interrupt = 1;
+        tick();
+        in_interrupt = 0;
+        ServicePending();
+    }
+    KernelUnlock();
+    return tick != NULL;
+}
+
 unsigned int Psyz_ClockFrames(void) { return counted_frames; }
 
 void PS1_EnterCriticalSection(void) {
@@ -585,7 +638,7 @@ static int ServiceTimers(uint32_t* deadline_us) {
     KernelLock();
     uint32_t now = NowUs();
     in_interrupt = 1;
-    for (int i = 0; i < LEN(counters); i++) {
+    for (int i = 0; i < LEN(counters) && !clock_replay; i++) {
         RootCounter* c = &counters[i];
         unsigned bit = 1u << (IRQ_RCNT0 + i);
         if (!c->period_us || !c->irq) {
@@ -607,7 +660,7 @@ static int ServiceTimers(uint32_t* deadline_us) {
             triggered = 1;
         }
     }
-    for (int i = 0; i < LEN(devices); i++) {
+    for (int i = 0; i < LEN(devices) && !clock_replay; i++) {
         DeviceTimer* d = &devices[i];
         if (!d->period_us) {
             continue;

@@ -10,6 +10,9 @@ static struct {
     u32 block, control;
 } mdec_dma[2];
 static int mdec_servicing;
+// On the replay's clock the MDEC output's transfer is held once its words
+// came, until Psyz_ClockFireMdecOut ends it.
+static int mdec_out_held;
 
 u32 Psyz_DmaReadControl(void) { return _dma_dpcr; }
 
@@ -25,6 +28,8 @@ u_long Psyz_DmaRead(PsyzDmaChannel ch, unsigned offset) {
 }
 
 static int ServiceMdec(PsyzDmaChannel ch) {
+    if (ch == DMA_CHANNEL_MDEC_OUT && mdec_out_held)
+        return 0;
     u32 control = mdec_dma[ch].control;
     u32 expected = ch == DMA_CHANNEL_MDEC_IN ? 0x01000201 : 0x01000200;
     if ((control & 0x01000603) != expected || !(_dma_dpcr & (8u << (ch * 4))))
@@ -40,6 +45,10 @@ static int ServiceMdec(PsyzDmaChannel ch) {
         return 0;
     mdec_dma[ch].address += words * 4;
     mdec_dma[ch].block &= 0xFFFF;
+    if (ch == DMA_CHANNEL_MDEC_OUT && Psyz_ClockIsReplay()) {
+        mdec_out_held = 1;
+        return 1;
+    }
     mdec_dma[ch].control &= ~0x01000000;
     Psyz_KernelDmaComplete(ch);
     return 1;
@@ -56,6 +65,26 @@ static void ServiceMdecPending(void) {
             break;
     }
     mdec_servicing = 0;
+}
+
+int Psyz_ClockFireMdecOut(void) {
+    if (!mdec_out_held)
+        return 0;
+    mdec_out_held = 0;
+    mdec_dma[DMA_CHANNEL_MDEC_OUT].control &= ~0x01000000;
+    Psyz_KernelDmaComplete(DMA_CHANNEL_MDEC_OUT);
+    ServiceMdecPending(); // a transfer queued while it was held
+    return 1;
+}
+
+int Psyz_ClockShowMdecOutBusy(int busy) {
+    if (!mdec_out_held)
+        return 0;
+    if (busy)
+        mdec_dma[DMA_CHANNEL_MDEC_OUT].control |= 0x01000000;
+    else
+        mdec_dma[DMA_CHANNEL_MDEC_OUT].control &= ~0x01000000;
+    return 1;
 }
 
 static void DmaMdec(PsyzDmaChannel ch, unsigned offset, u_long value) {

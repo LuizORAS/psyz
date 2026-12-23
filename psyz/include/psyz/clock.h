@@ -28,6 +28,68 @@ extern "C" {
 void Psyz_ClockSetCounted(void);
 
 /**
+ * @brief Run the console's time from a recording of the console
+ *
+ * The counted clock (Psyz_ClockSetCounted), except that nothing comes due by
+ * itself: no root counter's interrupt, no sector of the drive's read and no
+ * end of the MDEC output's transfer, which is held until the program ends
+ * it. The program delivers each where its recording placed it,
+ * with Psyz_ClockFireVBlank, Psyz_ClockFireCounter, Psyz_ClockFireDrive and
+ * Psyz_ClockFireMdecOut, says whether that channel shows busy meanwhile
+ * (Psyz_ClockShowMdecOutBusy), and gives what VSync returns.
+ *
+ * Call it before the program starts the console's devices.
+ */
+void Psyz_ClockSetReplay(void);
+
+/**
+ * @brief Whether the console's time runs from a recording
+ *
+ * @return Non-zero once Psyz_ClockSetReplay was called
+ */
+int Psyz_ClockIsReplay(void);
+
+/**
+ * @brief One vertical blank: the frame's time and SPU samples, then its
+ * interrupt, as VSync's wait gives it on the counted clock
+ */
+void Psyz_ClockFireVBlank(void);
+
+/**
+ * @brief The interrupt of a root counter, 0 to 2, as when it comes due
+ *
+ * @return Non-zero when the counter raises interrupts (SetRCnt with
+ * RCntMdINTR)
+ */
+int Psyz_ClockFireCounter(int counter);
+
+/**
+ * @brief The next sector of the drive's read (CdlReadN, CdlReadS), as when
+ * it comes due
+ *
+ * @return Non-zero when the drive reads
+ */
+int Psyz_ClockFireDrive(void);
+
+/**
+ * @brief The end of the MDEC output's transfer, held since its words came
+ *
+ * @return Non-zero when a transfer was held
+ */
+int Psyz_ClockFireMdecOut(void);
+
+/**
+ * @brief Whether a held MDEC output's transfer shows its channel busy
+ *
+ * A console's channel can show its transfer done before the transfer's
+ * interrupt comes; the recording says which the program read.
+ *
+ * @return Non-zero when a transfer is held, whose channel then shows busy as
+ * asked
+ */
+int Psyz_ClockShowMdecOutBusy(int busy);
+
+/**
  * @brief Whether the console's time is counted in vertical blanks
  *
  * @return Non-zero once Psyz_ClockSetCounted was called
